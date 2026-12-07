@@ -24,6 +24,7 @@ export const metadata: Metadata = {
     title: "Flywidus — Smart Flight Booking Platform",
     description:
       "Book domestic & international flights with instant PNR, multi-airline comparison, and secure Razorpay, Cashfree & Stripe checkout.",
+    images: [{ url: "/flywidus-logo.png", width: 232, height: 60, alt: "flywidus.com" }],
   },
   verification: {
     google: process.env.GOOGLE_SITE_VERIFICATION,
@@ -40,6 +41,7 @@ export default function RootLayout({
     "@type": "TravelAgency",
     name: "Flywidus",
     url: "https://flywidus.com",
+    logo: "https://flywidus.com/flywidus-logo.png",
     description: "Online Travel Agency for domestic and international flight reservations.",
   };
 

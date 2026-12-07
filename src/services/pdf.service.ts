@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import PDFDocument from "pdfkit";
 import { format } from "date-fns";
 import { SUPPORT_EMAIL, SUPPORT_PHONE } from "@/config/constants";
@@ -54,16 +56,31 @@ export const PdfService = {
 
       // Header Banner
       doc.rect(0, 0, doc.page.width, 86).fill("#0A1931");
-      doc
-        .fillColor("#FFFFFF")
-        .font("Helvetica-Bold")
-        .fontSize(22)
-        .text("FLYWIDUS", 40, 26);
-      doc
-        .fillColor("#FDBA74")
-        .font("Helvetica")
-        .fontSize(9)
-        .text("ELECTRONIC TICKET & TAX INVOICE", 40, 52);
+      const logoPath = path.join(process.cwd(), "public", "flywidus-logo.png");
+      if (fs.existsSync(logoPath)) {
+        doc.roundedRect(38, 16, 126, 36, 5).fill("#FFFFFF");
+        doc.image(logoPath, 44, 20, {
+          fit: [114, 28],
+          align: "center",
+          valign: "center",
+        });
+        doc
+          .fillColor("#FDBA74")
+          .font("Helvetica")
+          .fontSize(9)
+          .text("ELECTRONIC TICKET & TAX INVOICE", 40, 60);
+      } else {
+        doc
+          .fillColor("#FFFFFF")
+          .font("Helvetica-Bold")
+          .fontSize(22)
+          .text("FLYWIDUS", 40, 26);
+        doc
+          .fillColor("#FDBA74")
+          .font("Helvetica")
+          .fontSize(9)
+          .text("ELECTRONIC TICKET & TAX INVOICE", 40, 52);
+      }
 
       doc
         .fillColor("#FFFFFF")
