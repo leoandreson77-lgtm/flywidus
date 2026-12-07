@@ -1,0 +1,40 @@
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+import { CURRENCY_SYMBOLS } from "@/config/constants";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+export function formatCurrency(amount: number, currency = "INR"): string {
+  const rounded = Math.round(amount);
+  const symbol = CURRENCY_SYMBOLS[currency] ?? `${currency} `;
+  if (currency === "INR") {
+    return `${symbol}${rounded.toLocaleString("en-IN")}`;
+  }
+  return `${symbol}${rounded.toLocaleString("en-US")}`;
+}
+
+export function formatDuration(minutes: number): string {
+  const hrs = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+  if (hrs === 0) return `${mins}m`;
+  if (mins === 0) return `${hrs}h`;
+  return `${hrs}h ${mins}m`;
+}
+
+export function maskPassport(passportNumber?: string | null): string {
+  if (!passportNumber) return "Not Provided";
+  if (passportNumber.length <= 4) return "XXXX";
+  return `${"X".repeat(passportNumber.length - 4)}${passportNumber.slice(-4)}`;
+}
+
+export function generateBookingRef(): string {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let suffix = "";
+  for (let i = 0; i < 6; i++) {
+    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return `FW-${suffix}`;
+}
+

@@ -1,0 +1,513 @@
+import { differenceInMinutes, parseISO } from "date-fns";
+import { env } from "@/config/env";
+import { SupplierError } from "@/lib/errors";
+import type { IFlightSupplierAdapter } from "@/services/suppliers/supplier.interface";
+import type {
+  CabinClass,
+  CanonicalAirport,
+  CanonicalFlightOffer,
+  CanonicalLeg,
+  CanonicalPricedOffer,
+  CanonicalSearchRequest,
+  CanonicalSeatMap,
+  CanonicalSegment,
+  FareValidationResult,
+} from "@/types/flight";
+import type {
+  CanonicalBookingRequest,
+  CanonicalBookingResult,
+  CanonicalCancelResult,
+  CanonicalRefundResult,
+  CanonicalTicketResult,
+} from "@/types/booking";
+
+const DUFFEL_BASE_URL = "https://api.duffel.com";
+
+function mapCabinToDuffel(cabin: CabinClass): string {
+  switch (cabin) {
+    case "PREMIUM_ECONOMY":
+      return "premium_economy";
+    case "BUSINESS":
+      return "business";
+    case "FIRST":
+      return "first";
+    default:
+      return "economy";
+  }
+}
+
+interface DuffelSegmentRaw {
+  operating_carrier?: { iata_code?: string; name?: string; logo_symbol_url?: string };
+  marketing_carrier?: { iata_code?: string; name?: string; logo_symbol_url?: string };
+  marketing_carrier_flight_number?: string;
+  origin?: { iata_code?: string; city_name?: string; name?: string };
+  destination?: { iata_code?: string; city_name?: string; name?: string };
+  origin_terminal?: string | null;
+  destination_terminal?: string | null;
+  departing_at: string;
+  arriving_at: string;
+  aircraft?: { name?: string };
+  passengers?: Array<{
+    baggages?: Array<{ type: string; quantity: number }>;
+  }>;
+}
+
+interface DuffelSliceRaw {
+  origin?: { iata_code?: string };
+  destination?: { iata_code?: string };
+  segments: DuffelSegmentRaw[];
+}
+
+interface DuffelOfferRaw {
+  id: string;
+  total_amount: string;
+  base_amount?: string;
+  tax_amount?: string;
+  total_currency: string;
+  expires_at: string;
+  owner?: { iata_code?: string; name?: string; logo_symbol_url?: string };
+  slices: DuffelSliceRaw[];
+  conditions?: {
+    refund_before_departure?: { allowed?: boolean; penalty_amount?: string; penalty_currency?: string };
+    change_before_departure?: { allowed?: boolean; penalty_amount?: string; penalty_currency?: string };
+  };
+  available_services?: Array<{
+    id: string;
+    type: string;
+    total_amount: string;
+    total_currency: string;
+    metadata?: Record<string, unknown>;
+  }>;
+}
+
+export class DuffelAdapter implements IFlightSupplierAdapter {
+  readonly supplierCode = "DUFFEL" as const;
+  private readonly apiToken: string;
+
+  constructor(apiToken?: string) {
+    this.apiToken = apiToken ?? env.DUFFEL_ACCESS_TOKEN ?? "";
+  }
+
+  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+    if (!this.apiToken) {
+      throw new SupplierError("DUFFEL", "Duffel API token is not configured");
+    }
+
+    const res = await fetch(`${DUFFEL_BASE_URL}${path}`, {
+      ...init,
+      headers: {
+        Authorization: `Bearer ${this.apiToken}`,
+        "Duffel-Version": env.DUFFEL_API_VERSION,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new SupplierError("DUFFEL", `Duffel API failed (${res.status}): ${errText.slice(0, 300)}`);
+    }
+
+    return (await res.json()) as T;
+  }
+
+  private mapOffer(raw: DuffelOfferRaw, cabinClass: CabinClass): CanonicalFlightOffer {
+    const legs: CanonicalLeg[] = raw.slices.map((slice, legIndex) => {
+      const segments: CanonicalSegment[] = slice.segments.map((seg, segIndex) => {
+        const dep = parseISO(seg.departing_at);
+        const arr = parseISO(seg.arriving_at);
+        const durationMinutes = Math.max(1, differenceInMinutes(arr, dep));
+
+        const nextSeg = slice.segments[segIndex + 1];
+        const layoverMinutesAfter = nextSeg
+          ? Math.max(0, differenceInMinutes(parseISO(nextSeg.departing_at), arr))
+          : undefined;
+
+        const carrier = seg.marketing_carrier ?? seg.operating_carrier;
+        const checkedQty = seg.passengers?.[0]?.baggages?.find((b) => b.type === "checked")?.quantity ?? 1;
+        const carryOnQty = seg.passengers?.[0]?.baggages?.find((b) => b.type === "carry_on")?.quantity ?? 1;
+
+        return {
+          legIndex,
+          segmentIndex: segIndex,
+          airlineCode: carrier?.iata_code ?? raw.owner?.iata_code ?? "XX",
+          airlineName: carrier?.name ?? raw.owner?.name ?? "Airline",
+          airlineLogoUrl: carrier?.logo_symbol_url ?? raw.owner?.logo_symbol_url,
+          flightNumber: `${carrier?.iata_code ?? ""}-${seg.marketing_carrier_flight_number ?? "000"}`,
+          operatingAirlineCode: seg.operating_carrier?.iata_code,
+          originIata: seg.origin?.iata_code ?? "",
+          originCity: seg.origin?.city_name,
+          originAirportName: seg.origin?.name,
+          originTerminal: seg.origin_terminal ?? null,
+          destinationIata: seg.destination?.iata_code ?? "",
+          destinationCity: seg.destination?.city_name,
+          destinationAirportName: seg.destination?.name,
+          destTerminal: seg.destination_terminal ?? null,
+          departureAt: seg.departing_at,
+          arrivalAt: seg.arriving_at,
+          durationMinutes,
+          layoverMinutesAfter,
+          cabinClass,
+          aircraft: seg.aircraft?.name ?? null,
+          baggageCheckIn: checkedQty > 0 ? `${checkedQty} Piece (15–23 kg)` : "0 kg (Cabin Only)",
+          baggageCabin: `${carryOnQty} Piece (7 kg)`,
+        };
+      });
+
+      const firstSeg = segments[0];
+      const lastSeg = segments[segments.length - 1];
+      const totalDuration =
+        firstSeg && lastSeg
+          ? Math.max(1, differenceInMinutes(parseISO(lastSeg.arrivalAt), parseISO(firstSeg.departureAt)))
+          : 0;
+
+      return {
+        legIndex,
+        originIata: slice.origin?.iata_code ?? firstSeg?.originIata ?? "",
+        destinationIata: slice.destination?.iata_code ?? lastSeg?.destinationIata ?? "",
+        departureAt: firstSeg?.departureAt ?? "",
+        arrivalAt: lastSeg?.arrivalAt ?? "",
+        totalDurationMinutes: totalDuration,
+        stops: Math.max(0, segments.length - 1),
+        segments,
+      };
+    });
+
+    const total = Number.parseFloat(raw.total_amount);
+    const base = raw.base_amount ? Number.parseFloat(raw.base_amount) : Number((total * 0.78).toFixed(2));
+    const taxes = raw.tax_amount ? Number.parseFloat(raw.tax_amount) : Number((total - base).toFixed(2));
+    const refundable = Boolean(raw.conditions?.refund_before_departure?.allowed);
+    const changeable = Boolean(raw.conditions?.change_before_departure?.allowed);
+    const totalDurationMinutes = legs.reduce((acc, l) => acc + l.totalDurationMinutes, 0);
+    const maxStops = legs.reduce((acc, l) => Math.max(acc, l.stops), 0);
+
+    return {
+      offerId: `duffel_${raw.id}`,
+      externalOfferId: raw.id,
+      supplierCode: "DUFFEL",
+      validatingAirlineCode: raw.owner?.iata_code ?? legs[0]?.segments[0]?.airlineCode ?? "XX",
+      validatingAirlineName: raw.owner?.name ?? legs[0]?.segments[0]?.airlineName ?? "Airline",
+      validatingAirlineLogoUrl: raw.owner?.logo_symbol_url,
+      legs,
+      totalDurationMinutes,
+      maxStops,
+      cabinClass,
+      isRefundable: refundable,
+      fareRules: {
+        refundable,
+        changeable,
+        cancellationFee: raw.conditions?.refund_before_departure?.penalty_amount
+          ? Number.parseFloat(raw.conditions.refund_before_departure.penalty_amount)
+          : undefined,
+        changeFee: raw.conditions?.change_before_departure?.penalty_amount
+          ? Number.parseFloat(raw.conditions.change_before_departure.penalty_amount)
+          : undefined,
+        currency: raw.total_currency,
+        summaryText: refundable
+          ? "Refundable before departure subject to airline penalty."
+          : "Non-refundable fare. Airport taxes may be partially refundable.",
+      },
+      fareFamilies: [
+        {
+          id: "standard",
+          name: refundable ? "Flexi Standard" : "Saver",
+          baggageCheckIn: legs[0]?.segments[0]?.baggageCheckIn ?? "15 kg",
+          baggageCabin: "7 kg",
+          refundable,
+          seatSelectionIncluded: false,
+          mealIncluded: false,
+          priceDelta: 0,
+        },
+      ],
+      fareBreakdown: {
+        baseFare: base,
+        supplierTaxes: taxes,
+        markupAmount: 0,
+        convenienceFee: 0,
+        gstOnConvenienceFee: 0,
+        discountAmount: 0,
+        totalAmount: total,
+        expectedCommission: 0,
+        currency: raw.total_currency,
+        perPassengerAvg: total,
+      },
+      supportsSeatMap: true,
+      supportsAncillaries: Boolean(raw.available_services?.length),
+      expiresAt: raw.expires_at,
+      supplierRawContext: { duffelOfferId: raw.id },
+    };
+  }
+
+  async searchAirports(query: string): Promise<CanonicalAirport[]> {
+    const res = await this.request<{
+      data: Array<{ iata_code?: string; icao_code?: string; name: string; city_name?: string; iata_country_code?: string; time_zone?: string }>;
+    }>(`/air/airports?name=${encodeURIComponent(query)}&limit=10`);
+
+    return res.data
+      .filter((a) => Boolean(a.iata_code))
+      .map((a) => ({
+        iataCode: a.iata_code!,
+        icaoCode: a.icao_code ?? null,
+        name: a.name,
+        city: a.city_name ?? a.name,
+        countryCode: a.iata_country_code ?? "XX",
+        countryName: a.iata_country_code ?? "",
+        timezone: a.time_zone ?? "UTC",
+      }));
+  }
+
+  async searchOffers(criteria: CanonicalSearchRequest): Promise<CanonicalFlightOffer[]> {
+    const passengers: Array<{ type: string }> = [
+      ...Array.from({ length: criteria.passengers.adults }, () => ({ type: "adult" })),
+      ...Array.from({ length: criteria.passengers.children }, () => ({ type: "child" })),
+      ...Array.from({ length: criteria.passengers.infants }, () => ({ type: "infant_without_seat" })),
+    ];
+
+    const body = {
+      data: {
+        slices: criteria.legs.map((leg) => ({
+          origin: leg.origin,
+          destination: leg.destination,
+          departure_date: leg.departureDate,
+        })),
+        passengers,
+        cabin_class: mapCabinToDuffel(criteria.cabinClass),
+        max_connections: criteria.directOnly ? 0 : 2,
+      },
+    };
+
+    const res = await this.request<{ data: { offers: DuffelOfferRaw[] } }>(
+      "/air/offer_requests?return_offers=true",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    );
+
+    const paxCount = Math.max(1, criteria.passengers.adults + criteria.passengers.children);
+    return (res.data.offers ?? []).slice(0, 60).map((raw) => {
+      const offer = this.mapOffer(raw, criteria.cabinClass);
+      offer.fareBreakdown.perPassengerAvg = Number((offer.fareBreakdown.totalAmount / paxCount).toFixed(2));
+      return offer;
+    });
+  }
+
+  async priceOffer(externalOfferId: string): Promise<CanonicalPricedOffer> {
+    const res = await this.request<{ data: DuffelOfferRaw }>(
+      `/air/offers/${encodeURIComponent(externalOfferId)}?return_available_services=true`
+    );
+    const offer = this.mapOffer(res.data, "ECONOMY");
+
+    const availableAncillaries = (res.data.available_services ?? []).map((svc) => ({
+      id: svc.id,
+      type: (svc.type === "baggage" ? "BAGGAGE" : svc.type === "seat" ? "SEAT" : "MEAL") as
+        | "BAGGAGE"
+        | "MEAL"
+        | "SEAT",
+      code: svc.id,
+      name: svc.type === "baggage" ? "Extra Checked Baggage" : "Paid Ancillary Service",
+      description: `Duffel ${svc.type} service`,
+      price: Number.parseFloat(svc.total_amount),
+      currency: svc.total_currency,
+    }));
+
+    return {
+      ...offer,
+      priceChanged: false,
+      verifiedAt: new Date().toISOString(),
+      availableAncillaries,
+    };
+  }
+
+  async validateFare(externalOfferId: string): Promise<FareValidationResult> {
+    try {
+      const priced = await this.priceOffer(externalOfferId);
+      return { valid: true, priceChanged: priced.priceChanged, updatedOffer: priced };
+    } catch (err) {
+      return {
+        valid: false,
+        priceChanged: false,
+        reason: err instanceof Error ? err.message : "Offer no longer valid",
+      };
+    }
+  }
+
+  async getSeatMap(externalOfferId: string): Promise<CanonicalSeatMap | null> {
+    try {
+      const res = await this.request<{
+        data: Array<{
+          id: string;
+          segment_id: string;
+          cabins: Array<{
+            cabin_class: string;
+            rows: Array<{
+              sections: Array<{
+                elements: Array<{
+                  type: string;
+                  designator?: string;
+                  available_services?: Array<{ total_amount: string; total_currency: string }>;
+                }>;
+              }>;
+            }>;
+          }>;
+        }>;
+      }>(`/air/seat_maps?offer_id=${encodeURIComponent(externalOfferId)}`);
+
+      const first = res.data[0];
+      if (!first) return null;
+
+      return {
+        offerId: externalOfferId,
+        segmentId: first.segment_id,
+        cabins: first.cabins.map((c) => ({
+          cabinClass: "ECONOMY",
+          rows: c.rows.map((r, idx) => ({
+            rowNumber: idx + 1,
+            seats: r.sections.flatMap((sec) =>
+              sec.elements
+                .filter((el) => el.type === "seat" && el.designator)
+                .map((el) => ({
+                  designator: el.designator!,
+                  row: idx + 1,
+                  column: el.designator!.replace(/\d+/g, ""),
+                  available: Boolean(el.available_services?.length),
+                  isExitRow: false,
+                  isExtraLegroom: false,
+                  price: el.available_services?.[0] ? Number.parseFloat(el.available_services[0].total_amount) : 0,
+                  currency: el.available_services?.[0]?.total_currency ?? "INR",
+                }))
+            ),
+          })),
+        })),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async getAncillaries(externalOfferId: string) {
+    const priced = await this.priceOffer(externalOfferId);
+    return priced.availableAncillaries;
+  }
+
+  async createBooking(request: CanonicalBookingRequest): Promise<CanonicalBookingResult> {
+    const res = await this.request<{
+      data: {
+        id: string;
+        booking_reference: string;
+        documents?: Array<{ unique_identifier?: string }>;
+      };
+    }>("/air/orders", {
+      method: "POST",
+      body: JSON.stringify({
+        data: {
+          type: "instant",
+          selected_offers: [request.externalOfferId],
+          payments: [
+            {
+              type: "balance",
+              amount: request.expectedTotalFromSupplier.toFixed(2),
+              currency: request.currency,
+            },
+          ],
+          passengers: request.passengers.map((p, idx) => ({
+            id: `pas_${idx}`,
+            type: p.paxType === "INFANT" ? "infant_without_seat" : p.paxType.toLowerCase(),
+            title: p.title.toLowerCase(),
+            given_name: p.firstName,
+            family_name: p.lastName,
+            gender: p.gender === "F" ? "f" : "m",
+            born_on: p.dateOfBirth,
+            email: request.contact.email,
+            phone_number: request.contact.phone,
+            identity_documents: p.passportNumber
+              ? [
+                  {
+                    type: "passport",
+                    unique_identifier: p.passportNumber,
+                    expires_on: p.passportExpiry,
+                    issuing_country_code: p.issuingCountry ?? p.nationality,
+                  },
+                ]
+              : undefined,
+          })),
+        },
+      }),
+    });
+
+    return {
+      supplierOrderId: res.data.id,
+      pnr: res.data.booking_reference,
+      status: "CONFIRMED",
+      tickets: (res.data.documents ?? []).map((doc, idx) => ({
+        passengerIndex: idx,
+        ticketNumber: doc.unique_identifier ?? `${res.data.booking_reference}-${idx + 1}`,
+      })),
+    };
+  }
+
+  async issueTicket(supplierOrderId: string): Promise<CanonicalTicketResult> {
+    const order = await this.retrieveBooking(supplierOrderId);
+    return {
+      supplierOrderId,
+      pnr: order.pnr,
+      issued: order.status === "CONFIRMED",
+      tickets: order.tickets,
+    };
+  }
+
+  async retrieveBooking(supplierOrderId: string): Promise<CanonicalBookingResult> {
+    const res = await this.request<{
+      data: {
+        id: string;
+        booking_reference: string;
+        documents?: Array<{ unique_identifier?: string }>;
+      };
+    }>(`/air/orders/${encodeURIComponent(supplierOrderId)}`);
+
+    return {
+      supplierOrderId: res.data.id,
+      pnr: res.data.booking_reference,
+      status: "CONFIRMED",
+      tickets: (res.data.documents ?? []).map((d, i) => ({
+        passengerIndex: i,
+        ticketNumber: d.unique_identifier ?? `${res.data.booking_reference}-${i + 1}`,
+      })),
+    };
+  }
+
+  async cancelBooking(supplierOrderId: string): Promise<CanonicalCancelResult> {
+    const quote = await this.request<{
+      data: { id: string; refund_amount: string; refund_currency: string };
+    }>("/air/order_cancellations", {
+      method: "POST",
+      body: JSON.stringify({ data: { order_id: supplierOrderId } }),
+    });
+
+    await this.request(`/air/order_cancellations/${quote.data.id}/actions/confirm`, {
+      method: "POST",
+    });
+
+    const refundable = Number.parseFloat(quote.data.refund_amount);
+    return {
+      cancelled: true,
+      supplierCancelRef: quote.data.id,
+      refundableAmount: refundable,
+      penaltyAmount: 0,
+      currency: quote.data.refund_currency,
+    };
+  }
+
+  async processRefund(supplierOrderId: string): Promise<CanonicalRefundResult> {
+    const cancel = await this.cancelBooking(supplierOrderId);
+    return {
+      refunded: cancel.cancelled,
+      supplierRefundRef: cancel.supplierCancelRef ?? supplierOrderId,
+      amount: cancel.refundableAmount,
+      currency: cancel.currency,
+      status: "PROCESSED",
+    };
+  }
+}
+
