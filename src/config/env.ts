@@ -21,11 +21,11 @@ const envSchema = z.object({
     .default("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
   ENCRYPTION_KEY_VERSION: z.coerce.number().int().positive().default(1),
 
-  // Suppliers
+  // Suppliers (simulator is strictly forced off in production even if the env var is set)
   ENABLE_SANDBOX_SIMULATOR: z
     .enum(["true", "false"])
     .default(isProdEnv ? "false" : "true")
-    .transform((v) => v === "true"),
+    .transform((v) => !isProdEnv && v === "true"),
   DUFFEL_ACCESS_TOKEN: z.string().optional(),
   DUFFEL_API_VERSION: z.string().default("v2"),
   AMADEUS_CLIENT_ID: z.string().optional(),
