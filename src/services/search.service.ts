@@ -1,7 +1,8 @@
 import { OFFER_TTL_SECONDS, SEARCH_CACHE_TTL_SECONDS, SUPPLIER_SEARCH_TIMEOUT_MS } from "@/config/constants";
+import { env } from "@/config/env";
 import { SEED_AIRPORTS } from "@/config/reference-data";
 import { sha256 } from "@/lib/crypto";
-import { OfferExpiredError } from "@/lib/errors";
+import { AppError, OfferExpiredError } from "@/lib/errors";
 import { logger } from "@/lib/logger";
 import { prisma } from "@/lib/prisma";
 import { cacheGet, cacheSet } from "@/lib/redis";
@@ -164,6 +165,13 @@ export const SearchService = {
     const execution = (async (): Promise<SearchResponsePayload> => {
       try {
         const adapters = await SupplierRegistry.getActiveAdapters();
+        if (adapters.length === 0) {
+          throw new AppError(
+            "No active flight suppliers configured. Please set DUFFEL_ACCESS_TOKEN or Amadeus credentials.",
+            "NO_SUPPLIERS_CONFIGURED",
+            503
+          );
+        }
         const partialErrors: string[] = [];
         const suppliersQueried = adapters.map((a) => a.supplierCode);
 
@@ -271,6 +279,56 @@ export const SearchService = {
           criteria: CanonicalSearchRequest;
         };
       }
+
+      // Stateless serverless fallback: rehydrate live Duffel offer directly from Duffel API
+      if (offerId.startsWith("duffel_") && env.DUFFEL_ACCESS_TOKEN) {
+        try {
+          const externalOfferId = offerId.replace(/^duffel_/, "");
+          const adapter = await SupplierRegistry.getAdapter("DUFFEL");
+          const priced = await adapter.priceOffer(externalOfferId);
+          if (new Date(priced.expiresAt) >= new Date()) {
+            const ctxPassengers = (
+              priced.supplierRawContext as { passengers?: Array<{ type: string }> } | undefined
+            )?.passengers;
+            const adults = Math.max(
+              1,
+              ctxPassengers?.filter((p) => p.type === "adult").length ?? 1
+            );
+            const children = ctxPassengers?.filter((p) => p.type === "child").length ?? 0;
+            const infants =
+              ctxPassengers?.filter((p) => p.type === "infant_without_seat").length ?? 0;
+            const criteria: CanonicalSearchRequest = {
+              tripType:
+                priced.legs.length === 2 &&
+                priced.legs[0]?.destinationIata === priced.legs[1]?.originIata
+                  ? "ROUND_TRIP"
+                  : priced.legs.length > 1
+                  ? "MULTI_CITY"
+                  : "ONE_WAY",
+              legs: priced.legs.map((l) => ({
+                origin: l.originIata,
+                destination: l.destinationIata,
+                departureDate: l.departureAt.slice(0, 10),
+              })),
+              passengers: { adults, children, infants },
+              cabinClass: priced.cabinClass,
+              currency: priced.fareBreakdown.currency,
+            };
+            const paxCount = adults + children;
+            const [repriced] = await PricingService.priceOffers([priced], paxCount);
+            const hydrated: CanonicalFlightOffer = {
+              ...(repriced ?? priced),
+              offerId,
+              passengerCounts: criteria.passengers,
+            };
+            await cacheSet(`offer:${offerId}`, { offer: hydrated, criteria }, OFFER_TTL_SECONDS);
+            return { offer: hydrated, criteria };
+          }
+        } catch {
+          // Fall through to OfferExpiredError
+        }
+      }
+
       throw new OfferExpiredError();
     }
 

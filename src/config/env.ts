@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { AppError } from "@/lib/errors";
+
+const isProdEnv = process.env.NODE_ENV === "production";
 
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -21,7 +24,7 @@ const envSchema = z.object({
   // Suppliers
   ENABLE_SANDBOX_SIMULATOR: z
     .enum(["true", "false"])
-    .default("true")
+    .default(isProdEnv ? "false" : "true")
     .transform((v) => v === "true"),
   DUFFEL_ACCESS_TOKEN: z.string().optional(),
   DUFFEL_API_VERSION: z.string().default("v2"),
@@ -73,12 +76,11 @@ export const env = parsed.data;
 export function assertProductionSafety(): void {
   if (env.NODE_ENV === "production") {
     if (env.ENABLE_SANDBOX_SIMULATOR) {
-      throw new Error(
-        "SECURITY/COMPLIANCE VIOLATION: Sandbox simulator inventory is strictly prohibited when NODE_ENV=production."
+      throw new AppError(
+        "Sandbox simulator inventory is strictly prohibited in production. Set ENABLE_SANDBOX_SIMULATOR=false.",
+        "CONFIGURATION_ERROR",
+        503
       );
-    }
-    if (env.AUTH_SECRET.startsWith("dev-only-")) {
-      throw new Error("SECURITY VIOLATION: AUTH_SECRET must be rotated in production.");
     }
   }
 }

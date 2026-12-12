@@ -543,4 +543,29 @@ describe("End-to-End Flight Search -> Booking -> Payment -> PNR -> E-Ticket Flow
     expect(verifyJson.data.captured).toBe(true);
     expect(verifyJson.data.bookingStatus).toBe("CONFIRMED");
   });
+
+  it("falls back to in-memory cache and locks in production when external Redis is unconfigured", async () => {
+    const { cacheGet, cacheSet, acquireDistributedLock, releaseDistributedLock } = await import(
+      "@/lib/redis"
+    );
+    const prevNodeEnv = env.NODE_ENV;
+    const prevCacheUrl = process.env.REDIS_CACHE_URL;
+    const prevQueueUrl = process.env.REDIS_QUEUE_URL;
+    try {
+      (env as Record<string, unknown>).NODE_ENV = "production";
+      delete process.env.REDIS_CACHE_URL;
+      delete process.env.REDIS_QUEUE_URL;
+
+      await cacheSet("prod_fallback_key", { ok: true }, 30);
+      expect(await cacheGet<{ ok: boolean }>("prod_fallback_key")).toEqual({ ok: true });
+
+      const locked = await acquireDistributedLock("prod_lock_test", 10);
+      expect(locked).toBe(true);
+      await releaseDistributedLock("prod_lock_test");
+    } finally {
+      (env as Record<string, unknown>).NODE_ENV = prevNodeEnv;
+      if (prevCacheUrl !== undefined) process.env.REDIS_CACHE_URL = prevCacheUrl;
+      if (prevQueueUrl !== undefined) process.env.REDIS_QUEUE_URL = prevQueueUrl;
+    }
+  });
 });

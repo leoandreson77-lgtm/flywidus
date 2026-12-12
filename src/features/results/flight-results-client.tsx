@@ -65,11 +65,14 @@ export function FlightResultsClient({ criteria }: FlightResultsClientProps) {
     });
     const json = (await res.json()) as {
       success: boolean;
-      data?: { offers: CanonicalFlightOffer[] };
+      data?: { offers: CanonicalFlightOffer[]; meta?: { partialErrors?: string[] } };
       error?: { message: string };
     };
     if (!res.ok || !json.success || !json.data) {
       throw new Error(json.error?.message ?? "Unable to search flights");
+    }
+    if (json.data.offers.length === 0 && json.data.meta?.partialErrors?.length) {
+      setError(json.data.meta.partialErrors[0] ?? null);
     }
     return json.data.offers;
   }
@@ -116,17 +119,27 @@ export function FlightResultsClient({ criteria }: FlightResultsClientProps) {
       signal: controller.signal,
     })
       .then((res) =>
-        res.json().then((json: { success: boolean; data?: { offers: CanonicalFlightOffer[] }; error?: { message: string } }) => ({
-          ok: res.ok,
-          json,
-        }))
+        res.json().then(
+          (json: {
+            success: boolean;
+            data?: { offers: CanonicalFlightOffer[]; meta?: { partialErrors?: string[] } };
+            error?: { message: string };
+          }) => ({
+            ok: res.ok,
+            json,
+          })
+        )
       )
       .then(({ ok, json }) => {
         if (!ok || !json.success || !json.data) {
           throw new Error(json.error?.message ?? "Unable to search flights");
         }
         applyFetchedOffers(json.data.offers);
-        setError(null);
+        if (json.data.offers.length === 0 && json.data.meta?.partialErrors?.length) {
+          setError(json.data.meta.partialErrors[0] ?? null);
+        } else {
+          setError(null);
+        }
       })
       .catch((err) => {
         if (err instanceof Error && err.name === "AbortError") return;
@@ -270,6 +283,7 @@ export function FlightResultsClient({ criteria }: FlightResultsClientProps) {
   }
 
   const totalPax = criteria.passengers.adults + criteria.passengers.children + criteria.passengers.infants;
+  const displayCurrency = offers[0]?.fareBreakdown.currency ?? criteria.currency;
 
   return (
     <div className="space-y-6">
@@ -329,7 +343,7 @@ export function FlightResultsClient({ criteria }: FlightResultsClientProps) {
               priceBounds={priceBounds}
               durationBounds={durationBounds}
               airlineStats={airlineStats}
-              currency={criteria.currency}
+              currency={displayCurrency}
             />
           </div>
 
@@ -357,7 +371,7 @@ export function FlightResultsClient({ criteria }: FlightResultsClientProps) {
                 priceBounds={priceBounds}
                 durationBounds={durationBounds}
                 airlineStats={airlineStats}
-                currency={criteria.currency}
+                currency={displayCurrency}
               />
             </div>
           )}
@@ -371,7 +385,7 @@ export function FlightResultsClient({ criteria }: FlightResultsClientProps) {
                   id: "CHEAPEST" as SortMode,
                   title: "Cheapest",
                   sub: cheapestOffer
-                    ? formatCurrency(cheapestOffer.fareBreakdown.totalAmount, criteria.currency)
+                    ? formatCurrency(cheapestOffer.fareBreakdown.totalAmount, displayCurrency)
                     : "--",
                 },
                 {
@@ -383,7 +397,7 @@ export function FlightResultsClient({ criteria }: FlightResultsClientProps) {
                   id: "BEST" as SortMode,
                   title: "Best Value",
                   sub: bestOffer
-                    ? `${formatCurrency(bestOffer.fareBreakdown.totalAmount, criteria.currency)} · ${formatDuration(bestOffer.totalDurationMinutes)}`
+                    ? `${formatCurrency(bestOffer.fareBreakdown.totalAmount, displayCurrency)} · ${formatDuration(bestOffer.totalDurationMinutes)}`
                     : "--",
                 },
               ].map((tab) => (
