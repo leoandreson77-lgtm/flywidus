@@ -5,6 +5,8 @@ import { enforceRateLimit, RATE_LIMITS } from "@/lib/rate-limit";
 import { flightSearchSchema } from "@/lib/validators/flight";
 import { SearchService } from "@/services/search.service";
 
+export const maxDuration = 30;
+
 export async function POST(req: NextRequest) {
   try {
     const session = await auth().catch(() => null);

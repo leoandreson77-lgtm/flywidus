@@ -46,6 +46,7 @@ const envSchema = z.object({
   SMTP_USER: z.string().optional(),
   SMTP_PASS: z.string().optional(),
   EMAIL_FROM: z.string().default("Flywidus Travel <bookings@flywidus.com>"),
+  LEAD_NOTIFY_EMAIL: z.string().optional(),
   SMS_PROVIDER: z.enum(["console", "msg91"]).default("console"),
   MSG91_AUTH_KEY: z.string().optional(),
 

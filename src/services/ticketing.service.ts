@@ -102,6 +102,7 @@ export const TicketingService = {
           })),
           expectedTotalFromSupplier: devRecord.baseFare + devRecord.taxes,
           currency: devRecord.currency,
+          isSimulatedPayment: DevBookingStore.hasSimulatedPaymentForBooking(devRecord.id),
           supplierRawContext: devRecord.supplierRawContext,
         });
         devRecord.status = "CONFIRMED";
@@ -186,6 +187,11 @@ export const TicketingService = {
           segments: mappedSegments,
           expectedTotalFromSupplier: Number(booking.baseFare) + Number(booking.taxes),
           currency: booking.currency,
+          isSimulatedPayment: Boolean(
+            booking.payments[0]?.gatewayOrderId?.startsWith("dev_ord_") ||
+              booking.payments[0]?.gatewayOrderId?.startsWith("sim_ord_") ||
+              booking.payments[0]?.gatewayPaymentId?.startsWith("dev_pay_")
+          ),
           supplierRawContext: offerCtx,
         });
       }

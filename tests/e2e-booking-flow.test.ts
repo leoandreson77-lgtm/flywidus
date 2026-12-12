@@ -1,7 +1,9 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
 import { addDays, format } from "date-fns";
+import { env } from "@/config/env";
 import { DevBookingStore, isDbUnavailableError } from "@/lib/dev-booking-store";
+import { DuffelAdapter } from "@/services/suppliers/duffel.adapter";
 
 let mockUserSession: {
   user: { id: string; name: string; email: string; role: string; permissions: string[] };
@@ -36,6 +38,9 @@ describe("End-to-End Flight Search -> Booking -> Payment -> PNR -> E-Ticket Flow
 
   beforeEach(() => {
     mockUserSession = null;
+    (env as Record<string, unknown>).DUFFEL_ACCESS_TOKEN = "";
+    (env as Record<string, unknown>).AMADEUS_CLIENT_ID = "";
+    (env as Record<string, unknown>).AMADEUS_CLIENT_SECRET = "";
   });
 
   it("completes 1-adult booking, sandbox payment, supplier PNR confirmation, and PDF e-ticket", async () => {
@@ -350,5 +355,192 @@ describe("End-to-End Flight Search -> Booking -> Payment -> PNR -> E-Ticket Flow
     expect(DevBookingStore.getPaymentByOrderId("sim_ord_fail_1")?.status).toBe("FAILED");
     expect(DevBookingStore.getByRef("FW-FAIL01")?.status).toBe("PAYMENT_FAILED");
     expect(DevBookingStore.getByRef("FW-FAIL01")?.paymentStatus).toBe("FAILED");
+  });
+
+  it("blocks simulated-payment orders against live Duffel tokens and preserves Duffel passenger IDs", async () => {
+    const adapter = new DuffelAdapter("duffel_live_mock_token_for_unit_test");
+
+    await expect(
+      adapter.createBooking({
+        bookingRef: "FW-LIVEGUARD",
+        idempotencyKey: "44444444-4444-4444-8444-444444444444",
+        externalOfferId: "off_live_1",
+        supplierCode: "DUFFEL",
+        tripType: "ONE_WAY",
+        cabinClass: "ECONOMY",
+        contact: { email: "test@flywidus.com", phone: "+919876543210" },
+        passengers: [
+          {
+            paxType: "ADULT",
+            title: "MR",
+            firstName: "Aarav",
+            lastName: "Sharma",
+            gender: "M",
+            dateOfBirth: "1993-05-15",
+            nationality: "IN",
+          },
+        ],
+        segments: [],
+        expectedTotalFromSupplier: 94.4,
+        currency: "USD",
+        isSimulatedPayment: true,
+        supplierRawContext: {
+          supplierTotalAmount: "94.40",
+          supplierCurrency: "USD",
+          passengers: [{ id: "pas_duffel_real_999", type: "adult" }],
+        },
+      })
+    ).rejects.toThrow("simulated sandbox payment");
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          data: {
+            id: "ord_test_1",
+            booking_reference: "DUF99Z",
+            documents: [{ unique_identifier: "098-1234567890" }],
+          },
+        }),
+        { status: 201, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const res = await adapter.createBooking({
+      bookingRef: "FW-LIVEOK",
+      idempotencyKey: "55555555-5555-4555-8555-555555555555",
+      externalOfferId: "off_live_1",
+      supplierCode: "DUFFEL",
+      tripType: "ONE_WAY",
+      cabinClass: "ECONOMY",
+      contact: { email: "test@flywidus.com", phone: "+919876543210" },
+      passengers: [
+        {
+          paxType: "CHILD",
+          title: "MSTR",
+          firstName: "Kabir",
+          lastName: "Sharma",
+          gender: "M",
+          dateOfBirth: "2018-05-15",
+          nationality: "IN",
+        },
+      ],
+      segments: [],
+      expectedTotalFromSupplier: 94.4,
+      currency: "USD",
+      isSimulatedPayment: false,
+      supplierRawContext: {
+        supplierTotalAmount: "94.40",
+        supplierCurrency: "USD",
+        passengers: [{ id: "pas_duffel_child_42", type: "child" }],
+      },
+    });
+
+    expect(res.pnr).toBe("DUF99Z");
+    const sentBody = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body)) as {
+      data: {
+        passengers: Array<{ id: string; title: string }>;
+        payments: Array<{ amount: string; currency: string }>;
+      };
+    };
+    expect(sentBody.data.passengers[0]?.id).toBe("pas_duffel_child_42");
+    expect(sentBody.data.passengers[0]?.title).toBe("mr");
+    expect(sentBody.data.payments[0]).toEqual({
+      type: "balance",
+      amount: "94.40",
+      currency: "USD",
+    });
+    fetchSpy.mockRestore();
+  });
+
+  it("allows retrying initiatePayment when a previous popup closed in PAYMENT_PROCESSING", async () => {
+    const searchRes = await searchRoute(
+      jsonReq(
+        "http://localhost:3000/api/v1/flights/search",
+        {
+          tripType: "ONE_WAY",
+          legs: [{ origin: "DEL", destination: "BOM", departureDate: depDate }],
+          passengers: { adults: 1, children: 0, infants: 0 },
+          cabinClass: "ECONOMY",
+          currency: "INR",
+        },
+        "10.10.10.7"
+      )
+    );
+    const searchJson = (await searchRes.json()) as {
+      data: { offers: Array<{ offerId: string }> };
+    };
+    const offerId = searchJson.data.offers[0]!.offerId;
+
+    const bookRes = await createBookingRoute(
+      jsonReq(
+        "http://localhost:3000/api/v1/bookings",
+        {
+          idempotencyKey: "66666666-6666-4666-8666-666666666666",
+          offerId,
+          contact: { email: "retry@flywidus.com", phone: "+919876543210" },
+          acceptedFareTerms: true,
+          couponCode: "FLYFIRST",
+          passengers: [
+            {
+              paxType: "ADULT",
+              title: "MR",
+              firstName: "Vikram",
+              lastName: "Rao",
+              gender: "M",
+              dateOfBirth: "1992-07-07",
+              nationality: "IN",
+            },
+          ],
+        },
+        "10.10.10.8"
+      )
+    );
+    expect(bookRes.status).toBe(201);
+    const bookJson = (await bookRes.json()) as {
+      data: { booking: { bookingRef: string } };
+    };
+    const bookingRef = bookJson.data.booking.bookingRef;
+
+    const firstInit = await initiatePaymentRoute(
+      jsonReq(
+        "http://localhost:3000/api/v1/payments/initiate",
+        { bookingRef, gateway: "RAZORPAY" },
+        "10.10.10.9"
+      )
+    );
+    expect(firstInit.status).toBe(200);
+    expect(DevBookingStore.getByRef(bookingRef)?.status).toBe("PAYMENT_PROCESSING");
+
+    // Retry payment initiation while still PAYMENT_PROCESSING (e.g., modal dismissed & retried)
+    const retryInit = await initiatePaymentRoute(
+      jsonReq(
+        "http://localhost:3000/api/v1/payments/initiate",
+        { bookingRef, gateway: "CASHFREE" },
+        "10.10.10.10"
+      )
+    );
+    expect(retryInit.status).toBe(200);
+    const retryJson = (await retryInit.json()) as {
+      data: { order: { gatewayOrderId: string } };
+    };
+
+    const verifyRes = await verifyPaymentRoute(
+      jsonReq(
+        "http://localhost:3000/api/v1/payments/verify",
+        {
+          bookingRef,
+          gateway: "CASHFREE",
+          gatewayOrderId: retryJson.data.order.gatewayOrderId,
+          gatewayPaymentId: `dev_pay_${Date.now()}`,
+        },
+        "10.10.10.11"
+      )
+    );
+    expect(verifyRes.status).toBe(200);
+    const verifyJson = (await verifyRes.json()) as {
+      data: { captured: boolean; bookingStatus: string; pnr: string };
+    };
+    expect(verifyJson.data.captured).toBe(true);
+    expect(verifyJson.data.bookingStatus).toBe("CONFIRMED");
   });
 });

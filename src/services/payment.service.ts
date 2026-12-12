@@ -46,6 +46,7 @@ export const PaymentService = {
       id: string;
       bookingRef: string;
       status: string;
+      paymentStatus: string;
       totalAmount: unknown;
       currency: string;
       contactEmail: string;
@@ -65,7 +66,15 @@ export const PaymentService = {
       throw new NotFoundError(`Booking ${bookingRef} not found`);
     }
 
-    if (!["PENDING_PAYMENT", "PAYMENT_FAILED", "INITIATED"].includes(booking.status)) {
+    if (booking.paymentStatus === "CAPTURED") {
+      throw new PaymentError(`Payment is already captured for booking ${bookingRef}`);
+    }
+
+    if (
+      !["PENDING_PAYMENT", "PAYMENT_FAILED", "INITIATED", "PAYMENT_PROCESSING"].includes(
+        booking.status
+      )
+    ) {
       throw new PaymentError(`Cannot initiate payment while booking is ${booking.status}`);
     }
 

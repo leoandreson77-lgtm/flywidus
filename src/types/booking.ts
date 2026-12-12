@@ -55,6 +55,7 @@ export interface CanonicalBookingRequest {
   segments: CanonicalSegment[];
   expectedTotalFromSupplier: number;
   currency: string;
+  isSimulatedPayment?: boolean;
   supplierRawContext?: Record<string, unknown>;
 }
 

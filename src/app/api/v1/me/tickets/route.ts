@@ -3,6 +3,7 @@ import { z } from "zod";
 import { apiSuccess, handleApiError } from "@/lib/api-response";
 import { prisma } from "@/lib/prisma";
 import { requireSession } from "@/lib/rbac";
+import { NotificationService } from "@/services/notification.service";
 
 const createTicketSchema = z.object({
   bookingId: z.string().optional().nullable(),
@@ -48,6 +49,15 @@ export async function POST(req: NextRequest) {
           },
         ],
       },
+    });
+
+    await NotificationService.sendSupportTicketLead({
+      ticketNumber,
+      category: input.category,
+      subject: input.subject,
+      message: input.message,
+      customerEmail: session.user.email,
+      customerName: session.user.name,
     });
 
     return apiSuccess({ ticket }, 201);

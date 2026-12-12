@@ -86,5 +86,31 @@ describe("Pricing, Markup & Commission Engine", () => {
     expect(breakdown.gstOnConvenienceFee).toBe(53.82);
     expect(breakdown.totalAmount).toBe(5352.82);
   });
+
+  it("scales default INR convenience fee and flat markup proportionally for USD offers", () => {
+    const usdOffer: CanonicalFlightOffer = {
+      ...sampleOffer,
+      fareRules: { ...sampleOffer.fareRules, currency: "USD" },
+      fareBreakdown: {
+        ...sampleOffer.fareBreakdown,
+        baseFare: 74,
+        supplierTaxes: 20.4,
+        totalAmount: 94.4,
+        currency: "USD",
+        perPassengerAvg: 94.4,
+      },
+    };
+    const defaultMarkups: MarkupRuleInput[] = [
+      { id: "default_dom", routeScope: "DOMESTIC", calcType: "FLAT", value: 199, priority: 1 },
+    ];
+    const defaultComms: CommissionRuleInput[] = [
+      { id: "default_plb", routeScope: "ALL", calcType: "PERCENTAGE", value: 1.5, priority: 1 },
+    ];
+    const breakdown = computeOfferPricing(usdOffer, 1, defaultMarkups, defaultComms);
+    expect(breakdown.currency).toBe("USD");
+    expect(breakdown.markupAmount).toBe(2.34);
+    expect(breakdown.convenienceFee).toBe(3.52);
+    expect(breakdown.totalAmount).toBe(100.89);
+  });
 });
 

@@ -1,6 +1,7 @@
 import { CONVENIENCE_FEE_INR, GST_RATE_ON_SERVICE_FEE } from "@/config/constants";
 import { SEED_AIRPORTS } from "@/config/reference-data";
 import { prisma } from "@/lib/prisma";
+import { convertFromInr } from "@/lib/utils";
 import type { CabinClass, CanonicalFlightOffer, FareBreakdown, SupplierCode } from "@/types/flight";
 
 export interface MarkupRuleInput {
@@ -159,6 +160,7 @@ export function computeOfferPricing(
   commissionRules: CommissionRuleInput[],
   discountAmount = 0
 ): FareBreakdown {
+  const currency = offer.fareBreakdown.currency || "INR";
   const origin = offer.legs[0]?.originIata ?? "";
   const dest = offer.legs[0]?.destinationIata ?? "";
   const isDomestic = isDomesticItinerary(origin, dest);
@@ -176,8 +178,17 @@ export function computeOfferPricing(
   const supplierTotal = supplierBase + supplierTaxes;
 
   const markupRule = selectBestRule(markupRules, ctx);
+  const isDefaultRule = Boolean(markupRule?.id.startsWith("default_"));
+  const markupValue =
+    markupRule && isDefaultRule && markupRule.calcType === "FLAT" && currency !== "INR"
+      ? convertFromInr(markupRule.value, currency)
+      : markupRule?.value ?? 0;
+  const markupCap =
+    markupRule?.maxCap && isDefaultRule && currency !== "INR"
+      ? convertFromInr(markupRule.maxCap, currency)
+      : markupRule?.maxCap;
   const markupAmount = markupRule
-    ? calculateRuleAmount(supplierTotal, markupRule.calcType, markupRule.value, markupRule.maxCap)
+    ? calculateRuleAmount(supplierTotal, markupRule.calcType, markupValue, markupCap)
     : 0;
 
   const commissionRule = selectBestRule(commissionRules, ctx);
@@ -185,10 +196,11 @@ export function computeOfferPricing(
     ? calculateRuleAmount(supplierBase, commissionRule.calcType, commissionRule.value)
     : 0;
 
-  const convenienceFee = CONVENIENCE_FEE_INR;
+  const convenienceFee = convertFromInr(CONVENIENCE_FEE_INR, currency);
   const gstOnConvenienceFee = Math.round(convenienceFee * GST_RATE_ON_SERVICE_FEE * 100) / 100;
   const totalBeforeDiscount = supplierTotal + markupAmount + convenienceFee + gstOnConvenienceFee;
-  const safeDiscount = Math.min(Math.max(0, discountAmount), totalBeforeDiscount - 1);
+  const minFloor = convertFromInr(1, currency);
+  const safeDiscount = Math.min(Math.max(0, discountAmount), Math.max(0, totalBeforeDiscount - minFloor));
   const totalAmount = Math.round((totalBeforeDiscount - safeDiscount) * 100) / 100;
 
   return {
@@ -200,7 +212,7 @@ export function computeOfferPricing(
     discountAmount: safeDiscount,
     totalAmount,
     expectedCommission,
-    currency: offer.fareBreakdown.currency,
+    currency,
     perPassengerAvg: Math.round((totalAmount / Math.max(1, paxCount)) * 100) / 100,
   };
 }

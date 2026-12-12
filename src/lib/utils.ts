@@ -38,3 +38,20 @@ export function generateBookingRef(): string {
   return `FW-${suffix}`;
 }
 
+const INR_PER_CURRENCY: Record<string, number> = {
+  INR: 1,
+  USD: 85,
+  GBP: 108,
+  EUR: 92,
+  AED: 23,
+  SAR: 22.6,
+  SGD: 63,
+  AUD: 55,
+  CAD: 61,
+};
+
+export function convertFromInr(amountInr: number, currency = "INR"): number {
+  const rate = INR_PER_CURRENCY[currency.toUpperCase()] ?? 1;
+  return Math.round((amountInr / rate) * 100) / 100;
+}
+

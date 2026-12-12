@@ -190,6 +190,20 @@ export const DevBookingStore = {
   listByUser(userId: string) {
     return this.listAll().filter((b) => b.userId === userId);
   },
+  hasSimulatedPaymentForBooking(bookingId: string) {
+    for (const p of getStore().paymentsByOrderId.values()) {
+      if (
+        p.bookingId === bookingId &&
+        p.status === "CAPTURED" &&
+        (p.gatewayOrderId.startsWith("dev_ord_") ||
+          p.gatewayOrderId.startsWith("sim_ord_") ||
+          Boolean(p.gatewayPaymentId?.startsWith("dev_pay_")))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  },
   buildFromInput(params: {
     id: string;
     bookingRef: string;

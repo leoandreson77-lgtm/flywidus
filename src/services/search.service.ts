@@ -225,7 +225,9 @@ export const SearchService = {
           },
         };
 
-        await cacheSet(cacheKey, payload, SEARCH_CACHE_TTL_SECONDS);
+        if (finalOffers.length > 0 || partialErrors.length === 0) {
+          await cacheSet(cacheKey, payload, SEARCH_CACHE_TTL_SECONDS);
+        }
 
         // Log search metrics asynchronously (best effort)
         void prisma.flightSearch

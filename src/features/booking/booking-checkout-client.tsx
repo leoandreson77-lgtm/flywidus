@@ -23,7 +23,7 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useBookingStore } from "@/hooks/use-booking-store";
-import { cn, formatCurrency, formatDuration } from "@/lib/utils";
+import { cn, convertFromInr, formatCurrency, formatDuration } from "@/lib/utils";
 import type { CanonicalPricedOffer } from "@/types/flight";
 import type { PaymentGatewayType } from "@/types/payment";
 
@@ -192,16 +192,18 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
     return offer.fareFamilies.find((f) => f.id === fareFamilyId) ?? offer.fareFamilies[0] ?? null;
   }, [offer, fareFamilyId]);
 
+  const seatFeeUnit = convertFromInr(350, offer?.fareBreakdown.currency ?? "INR");
+
   const ancillaryTotal = useMemo(() => {
     if (!offer?.availableAncillaries) return 0;
     return passengers.reduce((sum, p) => {
       const bagPrice =
         offer.availableAncillaries.find((a) => a.code === p.baggageCode)?.price ?? 0;
       const mealPrice = offer.availableAncillaries.find((a) => a.code === p.mealCode)?.price ?? 0;
-      const seatFee = p.seatNumber ? 350 : 0;
+      const seatFee = p.seatNumber ? seatFeeUnit : 0;
       return sum + bagPrice + mealPrice + seatFee;
     }, 0);
-  }, [passengers, offer]);
+  }, [passengers, offer, seatFeeUnit]);
 
   const grandTotal = useMemo(() => {
     if (!offer) return 0;
@@ -225,12 +227,16 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
 
   function handlePreviewCoupon() {
     const code = couponCode.trim().toUpperCase();
-    if (!code) return;
+    if (!code || !offer) return;
+    const currency = offer.fareBreakdown.currency;
     if (code === "FLYFIRST") {
-      setAppliedCoupon({ code, discount: 600 });
+      setAppliedCoupon({ code, discount: convertFromInr(600, currency) });
       setError(null);
     } else if (code === "INTLFLY10" && isInternational) {
-      setAppliedCoupon({ code, discount: Math.min(3000, Math.round(grandTotal * 0.08)) });
+      setAppliedCoupon({
+        code,
+        discount: Math.min(convertFromInr(3000, currency), Math.round(grandTotal * 0.08 * 100) / 100),
+      });
       setError(null);
     } else {
       setAppliedCoupon({ code, discount: 0 });
@@ -260,7 +266,7 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
               offer.availableAncillaries.find((a) => a.code === p.baggageCode)?.price ?? 0;
             const mealPrice =
               offer.availableAncillaries.find((a) => a.code === p.mealCode)?.price ?? 0;
-            const seatPrice = p.seatNumber ? 350 : 0;
+            const seatPrice = p.seatNumber ? seatFeeUnit : 0;
             return {
               paxType: p.paxType,
               title: p.title,
@@ -514,21 +520,60 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
       )}
 
       {step === 4 && confirmedBooking ? (
-        <div className="mx-auto max-w-3xl rounded-3xl border border-emerald-200 bg-white p-8 shadow-lg text-center space-y-5">
-          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
-            <CheckCircle2 className="h-10 w-10" />
+        <div
+          className={cn(
+            "mx-auto max-w-3xl rounded-3xl border bg-white p-8 shadow-lg text-center space-y-5",
+            confirmedBooking.status === "TICKETING_FAILED"
+              ? "border-red-200"
+              : "border-emerald-200"
+          )}
+        >
+          <div
+            className={cn(
+              "mx-auto flex h-16 w-16 items-center justify-center rounded-full",
+              confirmedBooking.status === "TICKETING_FAILED"
+                ? "bg-red-50 text-red-600"
+                : "bg-emerald-50 text-emerald-600"
+            )}
+          >
+            {confirmedBooking.status === "TICKETING_FAILED" ? (
+              <AlertCircle className="h-10 w-10" />
+            ) : (
+              <CheckCircle2 className="h-10 w-10" />
+            )}
           </div>
-          <Badge variant={confirmedBooking.status === "CONFIRMED" ? "success" : "warning"}>
+          <Badge
+            variant={
+              confirmedBooking.status === "CONFIRMED"
+                ? "success"
+                : confirmedBooking.status === "TICKETING_FAILED"
+                ? "destructive"
+                : "warning"
+            }
+          >
             {confirmedBooking.status}
           </Badge>
           <h1 className="text-3xl font-extrabold text-slate-900">
             {confirmedBooking.status === "CONFIRMED"
               ? "Flight Ticket Confirmed!"
+              : confirmedBooking.status === "TICKETING_FAILED"
+              ? "Ticketing Not Completed"
               : "Payment Captured — Confirming Ticket"}
           </h1>
           <p className="text-sm text-slate-600">
-            Your confirmation e-ticket and tax invoice have been dispatched to{" "}
-            <strong>{effectiveEmail}</strong> and <strong>{contactPhone}</strong>.
+            {confirmedBooking.status === "TICKETING_FAILED" ? (
+              <>
+                Supplier PNR issuance could not be completed for{" "}
+                <strong>{confirmedBooking.bookingRef}</strong> (for example, live supplier balance
+                orders are blocked during simulated dev payments). No airline ticket was issued and
+                refund protection applies automatically.
+              </>
+            ) : (
+              <>
+                Your confirmation e-ticket and tax invoice have been dispatched to{" "}
+                <strong>{effectiveEmail}</strong> and <strong>{contactPhone}</strong>.
+              </>
+            )}
           </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 rounded-2xl bg-slate-50 p-5 text-left border border-slate-200">
@@ -541,7 +586,8 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
             <div>
               <div className="text-xs text-slate-500">Airline PNR</div>
               <div className="font-mono text-lg font-extrabold text-blue-700">
-                {confirmedBooking.pnr ?? "PROCESSING"}
+                {confirmedBooking.pnr ??
+                  (confirmedBooking.status === "TICKETING_FAILED" ? "NOT ISSUED" : "PROCESSING")}
               </div>
             </div>
             <div>
@@ -553,11 +599,13 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
           </div>
 
           <div className="flex flex-wrap justify-center gap-3 pt-3">
-            <Button variant="accent" size="lg" asChild>
-              <a href={`/api/v1/bookings/${encodeURIComponent(confirmedBooking.bookingRef)}/eticket`}>
-                <Download className="h-4 w-4" /> Download E-Ticket PDF
-              </a>
-            </Button>
+            {confirmedBooking.status === "CONFIRMED" && (
+              <Button variant="accent" size="lg" asChild>
+                <a href={`/api/v1/bookings/${encodeURIComponent(confirmedBooking.bookingRef)}/eticket`}>
+                  <Download className="h-4 w-4" /> Download E-Ticket PDF
+                </a>
+              </Button>
+            )}
             <Button variant="outline" size="lg" asChild>
               <Link href="/dashboard">Go to My Trips</Link>
             </Button>
@@ -774,9 +822,15 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
                             className="h-9 w-full rounded-lg border border-input bg-white px-2.5 text-xs"
                           >
                             <option value="">Auto-assign Free Seat</option>
-                            <option value="12A">12A (Window +₹350)</option>
-                            <option value="12F">12F (Window +₹350)</option>
-                            <option value="14C">14C (Aisle +₹350)</option>
+                            <option value="12A">
+                              12A (Window +{formatCurrency(seatFeeUnit, offer.fareBreakdown.currency)})
+                            </option>
+                            <option value="12F">
+                              12F (Window +{formatCurrency(seatFeeUnit, offer.fareBreakdown.currency)})
+                            </option>
+                            <option value="14C">
+                              14C (Aisle +{formatCurrency(seatFeeUnit, offer.fareBreakdown.currency)})
+                            </option>
                           </select>
                         </div>
                       </div>

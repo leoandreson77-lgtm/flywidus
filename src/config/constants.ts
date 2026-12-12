@@ -7,7 +7,7 @@ export const DEFAULT_CURRENCY = "INR";
 export const OFFER_TTL_SECONDS = 900; // 15 minutes
 export const SEARCH_CACHE_TTL_SECONDS = 300; // 5 minutes
 export const PAYMENT_WINDOW_MINUTES = 15;
-export const SUPPLIER_SEARCH_TIMEOUT_MS = 6500;
+export const SUPPLIER_SEARCH_TIMEOUT_MS = 18000;
 export const CONVENIENCE_FEE_INR = 299;
 export const GST_RATE_ON_SERVICE_FEE = 0.18;
 

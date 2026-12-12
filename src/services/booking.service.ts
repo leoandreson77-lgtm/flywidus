@@ -4,9 +4,10 @@ import { DevBookingStore, isDbUnavailableError } from "@/lib/dev-booking-store";
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { acquireDistributedLock, releaseDistributedLock } from "@/lib/redis";
-import { generateBookingRef, maskPassport } from "@/lib/utils";
+import { convertFromInr, generateBookingRef, maskPassport } from "@/lib/utils";
 import { createBookingSchema } from "@/lib/validators/booking";
 import { calculateRuleAmount, isDomesticItinerary } from "@/services/pricing.service";
+import { NotificationService } from "@/services/notification.service";
 import { SearchService } from "@/services/search.service";
 import { SupplierRegistry } from "@/services/suppliers/supplier.registry";
 import type { SupplierCode } from "@/types/flight";
@@ -102,7 +103,8 @@ export const BookingService = {
               offer.validatingAirlineCode,
               offer.legs[0]?.originIata ?? "",
               offer.legs[0]?.destinationIata ?? "",
-              userId
+              userId,
+              offer.fareBreakdown.currency
             );
             discountAmount = coupon.discountAmount;
             couponId = coupon.couponId;
@@ -207,22 +209,42 @@ export const BookingService = {
           return booking;
         });
 
+        const itinerarySummary = offer.legs
+          .map((l) => `${l.originIata}→${l.destinationIata}`)
+          .join(" / ");
+        await NotificationService.sendBookingLead({
+          bookingRef: created.bookingRef,
+          supplierCode: offer.supplierCode,
+          tripType: criteria.tripType,
+          cabinClass: criteria.cabinClass,
+          contactEmail: input.contact.email,
+          contactPhone: input.contact.phone,
+          totalAmount: Number(created.totalAmount),
+          currency: created.currency,
+          itinerarySummary,
+          passengers: input.passengers,
+        });
+
         return created;
       } catch (err) {
         if (!isDbUnavailableError(err)) throw err;
 
         let discountAmount = 0;
         const code = input.couponCode?.trim().toUpperCase();
-        if (code === "FLYFIRST") discountAmount = 600;
+        const offerCurrency = offer.fareBreakdown.currency;
+        if (code === "FLYFIRST") discountAmount = convertFromInr(600, offerCurrency);
         else if (code === "INTLFLY10") {
-          discountAmount = Math.min(3000, Math.round(baseTotalBeforeCoupon * 0.08));
+          discountAmount = Math.min(
+            convertFromInr(3000, offerCurrency),
+            Math.round(baseTotalBeforeCoupon * 0.08 * 100) / 100
+          );
         }
         const finalTotal = Math.max(
           1,
           Math.round((baseTotalBeforeCoupon - discountAmount) * 100) / 100
         );
 
-        return DevBookingStore.buildFromInput({
+        const devCreated = DevBookingStore.buildFromInput({
           id: `dev_bkg_${Date.now()}`,
           bookingRef,
           idempotencyKey: input.idempotencyKey,
@@ -252,6 +274,24 @@ export const BookingService = {
           cabinOverride: fareFamily?.baggageCabin,
           supplierRawContext: offer.supplierRawContext,
         });
+
+        const itinerarySummary = offer.legs
+          .map((l) => `${l.originIata}→${l.destinationIata}`)
+          .join(" / ");
+        await NotificationService.sendBookingLead({
+          bookingRef: devCreated.bookingRef,
+          supplierCode: offer.supplierCode,
+          tripType: criteria.tripType,
+          cabinClass: criteria.cabinClass,
+          contactEmail: input.contact.email,
+          contactPhone: input.contact.phone,
+          totalAmount: devCreated.totalAmount,
+          currency: devCreated.currency,
+          itinerarySummary,
+          passengers: input.passengers,
+        });
+
+        return devCreated;
       }
     } finally {
       await releaseDistributedLock(lockKey);
@@ -265,7 +305,8 @@ export const BookingService = {
     airlineCode: string,
     originIata: string,
     destinationIata: string,
-    userId?: string | null
+    userId?: string | null,
+    currency = "INR"
   ): Promise<{ couponId: string; discountAmount: number }> {
     const code = rawCode.trim().toUpperCase();
     const now = new Date();
@@ -275,9 +316,13 @@ export const BookingService = {
       throw new ValidationError("Coupon code is invalid or expired.");
     }
 
-    if (orderAmount < Number(coupon.minOrderAmount)) {
+    const scaledMinOrder =
+      currency === "INR"
+        ? Number(coupon.minOrderAmount)
+        : convertFromInr(Number(coupon.minOrderAmount), currency);
+    if (orderAmount < scaledMinOrder) {
       throw new ValidationError(
-        `Minimum booking value of ₹${Number(coupon.minOrderAmount)} required for ${code}.`
+        `Minimum booking value of ${scaledMinOrder} ${currency} required for ${code}.`
       );
     }
 
@@ -306,11 +351,21 @@ export const BookingService = {
       }
     }
 
+    const scaledValue =
+      coupon.discountType === "FLAT" && currency !== "INR"
+        ? convertFromInr(Number(coupon.discountValue), currency)
+        : Number(coupon.discountValue);
+    const scaledMaxDiscount = coupon.maxDiscount
+      ? currency === "INR"
+        ? Number(coupon.maxDiscount)
+        : convertFromInr(Number(coupon.maxDiscount), currency)
+      : null;
+
     const discountAmount = calculateRuleAmount(
       orderAmount,
       coupon.discountType,
-      Number(coupon.discountValue),
-      coupon.maxDiscount ? Number(coupon.maxDiscount) : null
+      scaledValue,
+      scaledMaxDiscount
     );
 
     return { couponId: coupon.id, discountAmount };
@@ -346,7 +401,8 @@ export const BookingService = {
         firstSeg?.airlineCode ?? "",
         firstSeg?.originIata ?? "",
         lastSeg?.destinationIata ?? "",
-        userId
+        userId,
+        booking.currency
       );
 
       const newTotal = Math.max(1, subtotal - discountAmount);
@@ -426,8 +482,9 @@ export const BookingService = {
       throw new ValidationError("No captured payment found to refund");
     }
 
-    let refundableAmount = Math.max(0, Number(booking.totalAmount) - 1800);
-    let penaltyAmount = Math.min(Number(booking.totalAmount), 1800);
+    const defaultPenalty = convertFromInr(1800, booking.currency);
+    let refundableAmount = Math.max(0, Number(booking.totalAmount) - defaultPenalty);
+    let penaltyAmount = Math.min(Number(booking.totalAmount), defaultPenalty);
     let supplierCancelRef: string | undefined;
 
     try {

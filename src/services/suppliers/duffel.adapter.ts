@@ -67,6 +67,7 @@ interface DuffelOfferRaw {
   expires_at: string;
   owner?: { iata_code?: string; name?: string; logo_symbol_url?: string };
   slices: DuffelSliceRaw[];
+  passengers?: Array<{ id: string; type: string }>;
   conditions?: {
     refund_before_departure?: { allowed?: boolean; penalty_amount?: string; penalty_currency?: string };
     change_before_departure?: { allowed?: boolean; penalty_amount?: string; penalty_currency?: string };
@@ -235,7 +236,13 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
       supportsSeatMap: true,
       supportsAncillaries: Boolean(raw.available_services?.length),
       expiresAt: raw.expires_at,
-      supplierRawContext: { duffelOfferId: raw.id },
+      supplierRawContext: {
+        duffelOfferId: raw.id,
+        supplierTotalAmount: raw.total_amount,
+        supplierCurrency: raw.total_currency,
+        cabinClass,
+        passengers: (raw.passengers ?? []).map((p) => ({ id: p.id, type: p.type })),
+      },
     };
   }
 
@@ -278,7 +285,7 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
     };
 
     const res = await this.request<{ data: { offers: DuffelOfferRaw[] } }>(
-      "/air/offer_requests?return_offers=true",
+      "/air/offer_requests?return_offers=true&supplier_timeout=12000",
       {
         method: "POST",
         body: JSON.stringify(body),
@@ -293,11 +300,18 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
     });
   }
 
-  async priceOffer(externalOfferId: string): Promise<CanonicalPricedOffer> {
+  async priceOffer(
+    externalOfferId: string,
+    rawContext?: Record<string, unknown>
+  ): Promise<CanonicalPricedOffer> {
     const res = await this.request<{ data: DuffelOfferRaw }>(
       `/air/offers/${encodeURIComponent(externalOfferId)}?return_available_services=true`
     );
-    const offer = this.mapOffer(res.data, "ECONOMY");
+    const cabinClass =
+      (rawContext?.offer as { cabinClass?: CabinClass } | undefined)?.cabinClass ??
+      (rawContext?.cabinClass as CabinClass | undefined) ??
+      "ECONOMY";
+    const offer = this.mapOffer(res.data, cabinClass);
 
     const availableAncillaries = (res.data.available_services ?? []).map((svc) => ({
       id: svc.id,
@@ -392,6 +406,46 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
   }
 
   async createBooking(request: CanonicalBookingRequest): Promise<CanonicalBookingResult> {
+    if (this.apiToken.startsWith("duffel_live_") && request.isSimulatedPayment) {
+      throw new SupplierError(
+        "DUFFEL",
+        "Refusing to place a live Duffel order from a simulated sandbox payment. Configure a real payment gateway or use a duffel_test_ token."
+      );
+    }
+
+    const ctx = request.supplierRawContext as
+      | {
+          supplierTotalAmount?: string;
+          supplierCurrency?: string;
+          passengers?: Array<{ id: string; type: string }>;
+        }
+      | undefined;
+
+    const remainingPool = [...(ctx?.passengers ?? [])];
+    const resolveDuffelPassengerId = (paxType: "ADULT" | "CHILD" | "INFANT", idx: number) => {
+      const targetType =
+        paxType === "INFANT" ? "infant_without_seat" : paxType.toLowerCase();
+      const matchIdx = remainingPool.findIndex((p) => p.type === targetType);
+      if (matchIdx >= 0) {
+        const [picked] = remainingPool.splice(matchIdx, 1);
+        if (picked?.id) return picked.id;
+      }
+      if (remainingPool.length > 0) {
+        const fallback = remainingPool.shift();
+        if (fallback?.id) return fallback.id;
+      }
+      return `pas_${idx}`;
+    };
+
+    const paymentAmount =
+      ctx?.supplierTotalAmount ?? request.expectedTotalFromSupplier.toFixed(2);
+    const paymentCurrency = ctx?.supplierCurrency ?? request.currency;
+
+    const mapDuffelTitle = (title: string) => {
+      const lower = title.toLowerCase();
+      return lower === "mstr" ? "mr" : lower;
+    };
+
     const res = await this.request<{
       data: {
         id: string;
@@ -407,14 +461,14 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
           payments: [
             {
               type: "balance",
-              amount: request.expectedTotalFromSupplier.toFixed(2),
-              currency: request.currency,
+              amount: paymentAmount,
+              currency: paymentCurrency,
             },
           ],
           passengers: request.passengers.map((p, idx) => ({
-            id: `pas_${idx}`,
+            id: resolveDuffelPassengerId(p.paxType, idx),
             type: p.paxType === "INFANT" ? "infant_without_seat" : p.paxType.toLowerCase(),
-            title: p.title.toLowerCase(),
+            title: mapDuffelTitle(p.title),
             given_name: p.firstName,
             family_name: p.lastName,
             gender: p.gender === "F" ? "f" : "m",
