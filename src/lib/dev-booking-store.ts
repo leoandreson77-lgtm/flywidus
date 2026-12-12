@@ -101,8 +101,7 @@ function getStore() {
   return globalForDevStore.__flywidusDevStore;
 }
 
-export function isDbUnavailableError(err: unknown): boolean {
-  if (env.NODE_ENV === "production") return false;
+export function isPostgresConnectionOrSchemaError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const e = err as {
     name?: unknown;
@@ -129,22 +128,30 @@ export function isDbUnavailableError(err: unknown): boolean {
     code === "P1002" ||
     code === "P1003" ||
     code === "P1017" ||
+    code === "P2021" ||
+    code === "P2022" ||
     lowerMsg.includes("econnrefused") ||
     lowerMsg.includes("eperm") ||
     lowerMsg.includes("postgresql connection") ||
     lowerMsg.includes("can't reach database server") ||
     lowerMsg.includes("connection terminated") ||
-    lowerMsg.includes("timeout expired")
+    lowerMsg.includes("timeout expired") ||
+    lowerMsg.includes("does not exist in the current database")
   ) {
     return true;
   }
-  if (e.cause && isDbUnavailableError(e.cause)) {
+  if (e.cause && isPostgresConnectionOrSchemaError(e.cause)) {
     return true;
   }
   if (Array.isArray(e.errors)) {
-    return e.errors.some((sub) => isDbUnavailableError(sub));
+    return e.errors.some((sub) => isPostgresConnectionOrSchemaError(sub));
   }
   return false;
+}
+
+export function isDbUnavailableError(err: unknown): boolean {
+  if (env.NODE_ENV === "production") return false;
+  return isPostgresConnectionOrSchemaError(err);
 }
 
 export const DevBookingStore = {

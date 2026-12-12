@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { encryptField } from "@/lib/crypto";
-import { DevBookingStore, isDbUnavailableError } from "@/lib/dev-booking-store";
-import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from "@/lib/errors";
+import {
+  DevBookingStore,
+  isDbUnavailableError,
+  isPostgresConnectionOrSchemaError,
+} from "@/lib/dev-booking-store";
+import { AppError, ConflictError, ForbiddenError, NotFoundError, ValidationError } from "@/lib/errors";
 import { prisma } from "@/lib/prisma";
 import { acquireDistributedLock, releaseDistributedLock } from "@/lib/redis";
 import { convertFromInr, generateBookingRef, maskPassport } from "@/lib/utils";
@@ -14,6 +18,38 @@ import type { SupplierCode } from "@/types/flight";
 
 type CreateBookingInput = z.infer<typeof createBookingSchema>;
 
+async function dispatchCheckoutLead(params: {
+  bookingRef: string;
+  offer: Awaited<ReturnType<typeof SearchService.getCachedOffer>>["offer"];
+  criteria: Awaited<ReturnType<typeof SearchService.getCachedOffer>>["criteria"];
+  input: CreateBookingInput;
+  totalAmount: number;
+}) {
+  const itinerarySummary = params.offer.legs
+    .map((l) => `${l.originIata}→${l.destinationIata}`)
+    .join(" / ");
+  await NotificationService.sendBookingLead({
+    bookingRef: params.bookingRef,
+    supplierCode: params.offer.supplierCode,
+    tripType: params.criteria.tripType,
+    cabinClass: params.criteria.cabinClass,
+    contactEmail: params.input.contact.email,
+    contactPhone: params.input.contact.phone,
+    totalAmount: params.totalAmount,
+    currency: params.offer.fareBreakdown.currency,
+    itinerarySummary,
+    passengers: params.input.passengers,
+  });
+}
+
+function buildDbUnavailableError() {
+  return new AppError(
+    "Booking database is not connected or migrated yet. Set a live PostgreSQL DATABASE_URL in Vercel and run prisma migrate deploy.",
+    "DATABASE_UNAVAILABLE",
+    503
+  );
+}
+
 export const BookingService = {
   async createBooking(input: CreateBookingInput, userId?: string | null) {
     const lockKey = `booking:${input.idempotencyKey}`;
@@ -24,14 +60,20 @@ export const BookingService = {
 
     try {
       let existing = null;
+      let dbDownInProd = false;
       try {
         existing = await prisma.booking.findUnique({
           where: { idempotencyKey: input.idempotencyKey },
           include: { segments: true, passengers: true },
         });
       } catch (err) {
-        if (!isDbUnavailableError(err)) throw err;
-        existing = DevBookingStore.getByIdem(input.idempotencyKey);
+        if (isDbUnavailableError(err)) {
+          existing = DevBookingStore.getByIdem(input.idempotencyKey);
+        } else if (isPostgresConnectionOrSchemaError(err)) {
+          dbDownInProd = true;
+        } else {
+          throw err;
+        }
       }
       if (existing) {
         return existing;
@@ -56,6 +98,17 @@ export const BookingService = {
       const bookingRef = generateBookingRef();
       const baseTotalBeforeCoupon =
         offer.fareBreakdown.totalAmount + fareFamilyDelta + ancillaryAmount;
+
+      if (dbDownInProd) {
+        await dispatchCheckoutLead({
+          bookingRef: `${bookingRef}-LEAD`,
+          offer,
+          criteria,
+          input,
+          totalAmount: Math.round(baseTotalBeforeCoupon * 100) / 100,
+        });
+        throw buildDbUnavailableError();
+      }
 
       try {
         const supplier = await prisma.supplier.upsert({
@@ -209,25 +262,29 @@ export const BookingService = {
           return booking;
         });
 
-        const itinerarySummary = offer.legs
-          .map((l) => `${l.originIata}→${l.destinationIata}`)
-          .join(" / ");
-        await NotificationService.sendBookingLead({
+        await dispatchCheckoutLead({
           bookingRef: created.bookingRef,
-          supplierCode: offer.supplierCode,
-          tripType: criteria.tripType,
-          cabinClass: criteria.cabinClass,
-          contactEmail: input.contact.email,
-          contactPhone: input.contact.phone,
+          offer,
+          criteria,
+          input,
           totalAmount: Number(created.totalAmount),
-          currency: created.currency,
-          itinerarySummary,
-          passengers: input.passengers,
         });
 
         return created;
       } catch (err) {
-        if (!isDbUnavailableError(err)) throw err;
+        if (!isDbUnavailableError(err)) {
+          if (isPostgresConnectionOrSchemaError(err)) {
+            await dispatchCheckoutLead({
+              bookingRef: `${bookingRef}-LEAD`,
+              offer,
+              criteria,
+              input,
+              totalAmount: Math.round(baseTotalBeforeCoupon * 100) / 100,
+            });
+            throw buildDbUnavailableError();
+          }
+          throw err;
+        }
 
         let discountAmount = 0;
         const code = input.couponCode?.trim().toUpperCase();
@@ -275,20 +332,12 @@ export const BookingService = {
           supplierRawContext: offer.supplierRawContext,
         });
 
-        const itinerarySummary = offer.legs
-          .map((l) => `${l.originIata}→${l.destinationIata}`)
-          .join(" / ");
-        await NotificationService.sendBookingLead({
+        await dispatchCheckoutLead({
           bookingRef: devCreated.bookingRef,
-          supplierCode: offer.supplierCode,
-          tripType: criteria.tripType,
-          cabinClass: criteria.cabinClass,
-          contactEmail: input.contact.email,
-          contactPhone: input.contact.phone,
+          offer,
+          criteria,
+          input,
           totalAmount: devCreated.totalAmount,
-          currency: devCreated.currency,
-          itinerarySummary,
-          passengers: input.passengers,
         });
 
         return devCreated;
