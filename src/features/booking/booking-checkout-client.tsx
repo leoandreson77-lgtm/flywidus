@@ -8,11 +8,11 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
-  CreditCard,
-  Download,
-  Lock,
   Luggage,
+  MailCheck,
+  PhoneCall,
   Plane,
+  Send,
   ShieldCheck,
   Tag,
   UserPlus,
@@ -23,9 +23,10 @@ import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useBookingStore } from "@/hooks/use-booking-store";
+import { calculateDefaultPromoDiscount, isInternationalRoute } from "@/lib/promo";
 import { cn, convertFromInr, formatCurrency, formatDuration } from "@/lib/utils";
+import { normalizePhoneInput } from "@/lib/validators/booking";
 import type { CanonicalPricedOffer } from "@/types/flight";
-import type { PaymentGatewayType } from "@/types/payment";
 
 interface PassengerFormState {
   paxType: "ADULT" | "CHILD" | "INFANT";
@@ -40,6 +41,16 @@ interface PassengerFormState {
   baggageCode: string;
   mealCode: string;
   seatNumber: string;
+}
+
+interface SubmittedLeadState {
+  leadRef: string;
+  status: string;
+  routeSummary: string;
+  totalAmount: number;
+  currency: string;
+  passengersCount: number;
+  fareVerified: boolean;
 }
 
 interface BookingCheckoutClientProps {
@@ -68,8 +79,8 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
   const [companyName, setCompanyName] = useState("");
   const [couponCode, setCouponCode] = useState("");
   const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discount: number } | null>(null);
+  const [specialRequests, setSpecialRequests] = useState("");
   const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [gateway, setGateway] = useState<PaymentGatewayType>("RAZORPAY");
 
   const buildDefaultPassengers = (counts?: {
     adults: number;
@@ -136,13 +147,7 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
     }
   }
 
-  const [confirmedBooking, setConfirmedBooking] = useState<{
-    bookingRef: string;
-    pnr: string | null;
-    status: string;
-    totalAmount: number;
-    currency: string;
-  } | null>(null);
+  const [submittedLead, setSubmittedLead] = useState<SubmittedLeadState | null>(null);
 
   const [idempotencyKey] = useState(() =>
     typeof crypto !== "undefined" && crypto.randomUUID
@@ -158,10 +163,18 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
       method: "POST",
     })
       .then((res) =>
-        res.json().then((json: { success: boolean; data?: { offer: CanonicalPricedOffer }; error?: { message: string } }) => ({
-          ok: res.ok,
-          json,
-        }))
+        res
+          .json()
+          .then(
+            (json: {
+              success: boolean;
+              data?: { offer: CanonicalPricedOffer };
+              error?: { message: string };
+            }) => ({
+              ok: res.ok,
+              json,
+            })
+          )
       )
       .then(({ ok, json }) => {
         if (cancelled) return;
@@ -205,20 +218,26 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
     }, 0);
   }, [passengers, offer, seatFeeUnit]);
 
+  const subtotalBeforeCoupon = useMemo(() => {
+    if (!offer) return 0;
+    return (
+      offer.fareBreakdown.totalAmount + (activeFamily?.priceDelta ?? 0) + ancillaryTotal
+    );
+  }, [offer, activeFamily, ancillaryTotal]);
+
   const grandTotal = useMemo(() => {
     if (!offer) return 0;
-    const base =
-      offer.fareBreakdown.totalAmount +
-      (activeFamily?.priceDelta ?? 0) +
-      ancillaryTotal -
-      (appliedCoupon?.discount ?? 0);
-    return Math.max(1, base);
-  }, [offer, activeFamily, ancillaryTotal, appliedCoupon]);
+    return Math.max(1, subtotalBeforeCoupon - (appliedCoupon?.discount ?? 0));
+  }, [offer, subtotalBeforeCoupon, appliedCoupon]);
 
   const isInternational = useMemo(() => {
     if (!offer) return false;
-    const indianCodes = new Set(["DEL", "BOM", "BLR", "HYD", "MAA", "CCU", "GOI", "GOX", "AMD", "PNQ", "COK", "JAI", "LKO", "GAU", "SXR", "IXC", "PAT", "BBI", "VNS", "TRV"]);
-    return offer.legs.some((l) => !indianCodes.has(l.originIata) || !indianCodes.has(l.destinationIata));
+    return isInternationalRoute(offer.legs);
+  }, [offer]);
+
+  const routeSummary = useMemo(() => {
+    if (!offer) return "";
+    return offer.legs.map((l) => `${l.originIata}→${l.destinationIata}`).join(" / ");
   }, [offer]);
 
   function updatePassenger(index: number, patch: Partial<PassengerFormState>) {
@@ -226,40 +245,97 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
   }
 
   function handlePreviewCoupon() {
-    const code = couponCode.trim().toUpperCase();
-    if (!code || !offer) return;
-    const currency = offer.fareBreakdown.currency;
-    if (code === "FLYFIRST") {
-      setAppliedCoupon({ code, discount: convertFromInr(600, currency) });
-      setError(null);
-    } else if (code === "INTLFLY10" && isInternational) {
-      setAppliedCoupon({
-        code,
-        discount: Math.min(convertFromInr(3000, currency), Math.round(grandTotal * 0.08 * 100) / 100),
-      });
-      setError(null);
-    } else {
-      setAppliedCoupon({ code, discount: 0 });
+    if (!offer) return;
+    const result = calculateDefaultPromoDiscount({
+      couponCode,
+      subtotal: subtotalBeforeCoupon,
+      currency: offer.fareBreakdown.currency,
+      isInternational,
+    });
+    if (!result) return;
+    if (result.discount <= 0) {
+      setAppliedCoupon(null);
+      setError(`Promo code "${result.code}" is not valid for this itinerary.`);
+      return;
     }
+    setAppliedCoupon(result);
+    setError(null);
   }
 
-  async function handleProceedToPayment() {
+  function validateStepTwo(): boolean {
+    const email = effectiveEmail.trim();
+    const normalizedPhone = normalizePhoneInput(contactPhone);
+    if (!/^\S+@\S+\.\S+$/.test(email)) {
+      setError("Please enter a valid contact email address.");
+      return false;
+    }
+    if (!/^\+?[1-9]\d{7,14}$/.test(normalizedPhone)) {
+      setError("Please enter a valid mobile / WhatsApp number (e.g. +919876543210).");
+      return false;
+    }
+    for (let i = 0; i < passengers.length; i++) {
+      const p = passengers[i]!;
+      if (!p.firstName.trim() || !p.lastName.trim()) {
+        setError(`Please enter full first and last name for Passenger ${i + 1}.`);
+        return false;
+      }
+      if (!/^[a-zA-Z\s'-]+$/.test(p.firstName.trim()) || !/^[a-zA-Z\s'-]+$/.test(p.lastName.trim())) {
+        setError(`Passenger ${i + 1} name may only contain letters, spaces, hyphens, or apostrophes.`);
+        return false;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(p.dateOfBirth)) {
+        setError(`Please enter a valid date of birth for Passenger ${i + 1}.`);
+        return false;
+      }
+      if (p.passportNumber.trim() && !/^[A-Z0-9]{6,15}$/.test(p.passportNumber.trim().toUpperCase())) {
+        setError(`Passenger ${i + 1} passport number must be 6–15 letters/digits.`);
+        return false;
+      }
+    }
+    if (wantGst) {
+      const cleanGstin = gstin.trim().toUpperCase();
+      if (!/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(cleanGstin)) {
+        setError("Please enter a valid 15-character GSTIN or uncheck GST.");
+        return false;
+      }
+      if (companyName.trim().length < 2) {
+        setError("Please enter the registered company name for GST.");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async function handleSubmitBookingLead() {
     if (!offer) return;
     setError(null);
     setSubmitting(true);
 
     try {
-      // 1. Create Idempotent Booking in PENDING_PAYMENT
-      const bookingRes = await fetch("/api/v1/bookings", {
+      const tripType =
+        offer.legs.length === 2 && offer.legs[0]?.destinationIata === offer.legs[1]?.originIata
+          ? "ROUND_TRIP"
+          : offer.legs.length > 1
+          ? "MULTI_CITY"
+          : "ONE_WAY";
+
+      const taxesAndFees =
+        offer.fareBreakdown.supplierTaxes +
+        offer.fareBreakdown.markupAmount +
+        offer.fareBreakdown.convenienceFee +
+        offer.fareBreakdown.gstOnConvenienceFee;
+
+      const leadRes = await fetch("/api/v1/leads/booking", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           idempotencyKey,
           offerId: offer.offerId,
           fareFamilyId,
-          contact: { email: effectiveEmail, phone: contactPhone },
-          gst: wantGst ? { gstin, companyName } : null,
-          couponCode: appliedCoupon?.code || "",
+          contact: { email: effectiveEmail.trim(), phone: normalizePhoneInput(contactPhone) },
+          gst: wantGst ? { gstin: gstin.trim().toUpperCase(), companyName: companyName.trim() } : null,
+          couponCode: appliedCoupon && appliedCoupon.discount > 0 ? appliedCoupon.code : "",
+          specialRequests: specialRequests.trim(),
           acceptedFareTerms: acceptedTerms,
           passengers: passengers.map((p) => {
             const bagPrice =
@@ -270,12 +346,12 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
             return {
               paxType: p.paxType,
               title: p.title,
-              firstName: p.firstName,
-              lastName: p.lastName,
+              firstName: p.firstName.trim(),
+              lastName: p.lastName.trim(),
               gender: p.gender,
               dateOfBirth: p.dateOfBirth,
               nationality: p.nationality,
-              passportNumber: p.passportNumber || undefined,
+              passportNumber: p.passportNumber.trim() || undefined,
               passportExpiry: p.passportExpiry || undefined,
               ancillaries: {
                 baggageCode: p.baggageCode || undefined,
@@ -285,167 +361,50 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
               },
             };
           }),
+          offerFallback: {
+            supplierCode: offer.supplierCode,
+            routeSummary,
+            tripType,
+            cabinClass: offer.cabinClass,
+            fareFamilyName: activeFamily?.name,
+            fareFamilyDelta: activeFamily?.priceDelta ?? 0,
+            isRefundable: offer.isRefundable,
+            currency: offer.fareBreakdown.currency,
+            baseFare: offer.fareBreakdown.baseFare,
+            taxesAndFees,
+            totalAmount: grandTotal,
+            segments: offer.legs.flatMap((leg) =>
+              leg.segments.map((seg) => ({
+                airlineName: seg.airlineName,
+                flightNumber: seg.flightNumber,
+                originIata: seg.originIata,
+                destinationIata: seg.destinationIata,
+                departureAt: seg.departureAt,
+                arrivalAt: seg.arrivalAt,
+                baggageCheckIn: activeFamily?.baggageCheckIn ?? seg.baggageCheckIn,
+                baggageCabin: activeFamily?.baggageCabin ?? seg.baggageCabin,
+              }))
+            ),
+          },
         }),
       });
 
-      const bookingJson = (await bookingRes.json()) as {
+      const leadJson = (await leadRes.json()) as {
         success: boolean;
-        data?: { booking: { bookingRef: string; totalAmount: number; currency: string } };
-        error?: { message: string };
+        data?: { lead: SubmittedLeadState };
+        error?: { message?: string; details?: Record<string, string[] | undefined> };
       };
-      if (!bookingRes.ok || !bookingJson.success || !bookingJson.data) {
-        throw new Error(bookingJson.error?.message ?? "Unable to create booking");
+      if (!leadRes.ok || !leadJson.success || !leadJson.data) {
+        const firstDetail = leadJson.error?.details
+          ? Object.values(leadJson.error.details).flat().find(Boolean)
+          : undefined;
+        throw new Error(firstDetail ?? leadJson.error?.message ?? "Unable to submit booking request");
       }
 
-      const createdBooking = bookingJson.data.booking;
-
-      // 2. Initiate Payment Order
-      const payInitRes = await fetch("/api/v1/payments/initiate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          bookingRef: createdBooking.bookingRef,
-          gateway,
-        }),
-      });
-      const payInitJson = (await payInitRes.json()) as {
-        success: boolean;
-        data?: {
-          order: {
-            gateway: "RAZORPAY" | "CASHFREE" | "STRIPE";
-            gatewayOrderId: string;
-            paymentSessionId?: string;
-            cashfreeMode?: "sandbox" | "production";
-            clientSecret?: string;
-            checkoutUrl?: string;
-            publicKey?: string;
-            amountMinor: number;
-            currency: string;
-            sandboxSimulated?: boolean;
-          };
-        };
-        error?: { message: string };
-      };
-      if (!payInitRes.ok || !payInitJson.success || !payInitJson.data) {
-        throw new Error(payInitJson.error?.message ?? "Payment order initiation failed");
-      }
-
-      const order = payInitJson.data.order;
-
-      const loadGatewayScript = (src: string) =>
-        new Promise<boolean>((resolve) => {
-          if (document.querySelector(`script[src="${src}"]`)) {
-            resolve(true);
-            return;
-          }
-          const script = document.createElement("script");
-          script.src = src;
-          script.async = true;
-          script.onload = () => resolve(true);
-          script.onerror = () => resolve(false);
-          document.body.appendChild(script);
-        });
-
-      let gatewayPaymentId: string | undefined;
-      let signature: string | undefined;
-
-      if (order.sandboxSimulated) {
-        gatewayPaymentId = `dev_pay_${Date.now()}`;
-      } else if (order.gateway === "RAZORPAY") {
-        const loaded = await loadGatewayScript("https://checkout.razorpay.com/v1/checkout.js");
-        const RazorpayCtor = (
-          window as unknown as {
-            Razorpay?: new (opts: Record<string, unknown>) => { open: () => void };
-          }
-        ).Razorpay;
-        if (!loaded || !RazorpayCtor || !order.publicKey) {
-          throw new Error("Unable to initialize Razorpay Checkout SDK");
-        }
-        const rzpResult = await new Promise<{
-          razorpay_payment_id: string;
-          razorpay_signature: string;
-        }>((resolve, reject) => {
-          const rzp = new RazorpayCtor({
-            key: order.publicKey,
-            amount: order.amountMinor,
-            currency: order.currency,
-            name: "Flywidus",
-            description: `Flight Booking ${createdBooking.bookingRef}`,
-            order_id: order.gatewayOrderId,
-            handler: (resp: { razorpay_payment_id: string; razorpay_signature: string }) =>
-              resolve(resp),
-            modal: {
-              ondismiss: () => reject(new Error("Payment was cancelled before completion")),
-            },
-          });
-          rzp.open();
-        });
-        gatewayPaymentId = rzpResult.razorpay_payment_id;
-        signature = rzpResult.razorpay_signature;
-      } else if (order.gateway === "CASHFREE") {
-        const loaded = await loadGatewayScript("https://sdk.cashfree.com/js/v3/cashfree.js");
-        const CashfreeFactory = (
-          window as unknown as {
-            Cashfree?: (opts: { mode: "sandbox" | "production" }) => {
-              checkout: (opts: { paymentSessionId: string; redirectTarget: string }) => Promise<{
-                error?: { message?: string };
-              }>;
-            };
-          }
-        ).Cashfree;
-        if (!loaded || !CashfreeFactory || !order.paymentSessionId) {
-          throw new Error("Unable to initialize Cashfree Checkout SDK");
-        }
-        const cf = CashfreeFactory({ mode: order.cashfreeMode ?? "sandbox" });
-        const cfRes = await cf.checkout({
-          paymentSessionId: order.paymentSessionId,
-          redirectTarget: "_modal",
-        });
-        if (cfRes?.error) {
-          throw new Error(cfRes.error.message ?? "Cashfree payment failed or was cancelled");
-        }
-      } else if (order.gateway === "STRIPE") {
-        if (order.checkoutUrl) {
-          window.location.href = order.checkoutUrl;
-          return;
-        }
-        throw new Error(
-          "Stripe PaymentIntent was initialized, but live card collection requires Stripe Elements on the client."
-        );
-      }
-
-      // 3. Verify Payment & Trigger Supplier PNR Issuance
-      const verifyRes = await fetch("/api/v1/payments/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          bookingRef: createdBooking.bookingRef,
-          gateway,
-          gatewayOrderId: order.gatewayOrderId,
-          gatewayPaymentId,
-          signature,
-        }),
-      });
-      const verifyJson = (await verifyRes.json()) as {
-        success: boolean;
-        data?: { captured: boolean; bookingStatus: string; pnr?: string | null };
-        error?: { message: string };
-      };
-
-      if (!verifyRes.ok || !verifyJson.success || !verifyJson.data) {
-        throw new Error(verifyJson.error?.message ?? "Payment verification failed");
-      }
-
-      setConfirmedBooking({
-        bookingRef: createdBooking.bookingRef,
-        pnr: verifyJson.data.pnr ?? null,
-        status: verifyJson.data.bookingStatus,
-        totalAmount: Number(createdBooking.totalAmount),
-        currency: createdBooking.currency,
-      });
+      setSubmittedLead(leadJson.data.lead);
       setStep(4);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Booking checkout failed");
+      setError(err instanceof Error ? err.message : "Booking request failed. Please retry.");
     } finally {
       setSubmitting(false);
     }
@@ -453,11 +412,12 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
 
   if (loadingOffer) {
     return (
-      <div className="mx-auto max-w-5xl px-4 py-12 text-center space-y-3">
-        <div className="inline-block h-10 w-10 animate-spin rounded-full border-4 border-blue-600 border-t-transparent" />
-        <p className="text-sm font-semibold text-slate-600">
-          Verifying live airline fare availability & rules...
-        </p>
+      <div className="mx-auto max-w-6xl px-4 py-12 space-y-6">
+        <div className="h-12 w-72 rounded-xl bg-slate-200 animate-pulse" />
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="lg:col-span-8 h-96 rounded-2xl bg-slate-200 animate-pulse" />
+          <div className="lg:col-span-4 h-72 rounded-2xl bg-slate-200 animate-pulse" />
+        </div>
       </div>
     );
   }
@@ -465,8 +425,8 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
   if (!offer) {
     return (
       <div className="mx-auto max-w-2xl px-4 py-16 text-center space-y-4">
-        <AlertCircle className="mx-auto h-12 w-12 text-orange-500" />
-        <h1 className="text-2xl font-extrabold text-slate-900">Flight Offer Expired</h1>
+        <AlertCircle className="mx-auto h-12 w-12 text-red-500" />
+        <h1 className="text-2xl font-extrabold text-slate-900">Offer No Longer Available</h1>
         <p className="text-sm text-slate-500">
           {error ?? "Flight fares update in real-time. Please run a fresh search to lock the latest fare."}
         </p>
@@ -484,8 +444,8 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
         {[
           { num: 1, label: "Review Itinerary" },
           { num: 2, label: "Travellers & Add-ons" },
-          { num: 3, label: "Payment" },
-          { num: 4, label: "PNR & E-Ticket" },
+          { num: 3, label: "Confirm Request" },
+          { num: 4, label: "Request Submitted" },
         ].map((item) => (
           <div key={item.num} className="flex items-center gap-2.5">
             <div
@@ -519,95 +479,50 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
         </div>
       )}
 
-      {step === 4 && confirmedBooking ? (
-        <div
-          className={cn(
-            "mx-auto max-w-3xl rounded-3xl border bg-white p-8 shadow-lg text-center space-y-5",
-            confirmedBooking.status === "TICKETING_FAILED"
-              ? "border-red-200"
-              : "border-emerald-200"
-          )}
-        >
-          <div
-            className={cn(
-              "mx-auto flex h-16 w-16 items-center justify-center rounded-full",
-              confirmedBooking.status === "TICKETING_FAILED"
-                ? "bg-red-50 text-red-600"
-                : "bg-emerald-50 text-emerald-600"
-            )}
-          >
-            {confirmedBooking.status === "TICKETING_FAILED" ? (
-              <AlertCircle className="h-10 w-10" />
-            ) : (
-              <CheckCircle2 className="h-10 w-10" />
-            )}
+      {step === 4 && submittedLead ? (
+        <div className="mx-auto max-w-3xl rounded-3xl border border-emerald-200 bg-white p-8 shadow-lg text-center space-y-5">
+          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-emerald-50 text-emerald-600">
+            <CheckCircle2 className="h-10 w-10" />
           </div>
-          <Badge
-            variant={
-              confirmedBooking.status === "CONFIRMED"
-                ? "success"
-                : confirmedBooking.status === "TICKETING_FAILED"
-                ? "destructive"
-                : "warning"
-            }
-          >
-            {confirmedBooking.status}
-          </Badge>
-          <h1 className="text-3xl font-extrabold text-slate-900">
-            {confirmedBooking.status === "CONFIRMED"
-              ? "Flight Ticket Confirmed!"
-              : confirmedBooking.status === "TICKETING_FAILED"
-              ? "Ticketing Not Completed"
-              : "Payment Captured — Confirming Ticket"}
-          </h1>
-          <p className="text-sm text-slate-600">
-            {confirmedBooking.status === "TICKETING_FAILED" ? (
-              <>
-                Supplier PNR issuance could not be completed for{" "}
-                <strong>{confirmedBooking.bookingRef}</strong> (for example, live supplier balance
-                orders are blocked during simulated dev payments). No airline ticket was issued and
-                refund protection applies automatically.
-              </>
-            ) : (
-              <>
-                Your confirmation e-ticket and tax invoice have been dispatched to{" "}
-                <strong>{effectiveEmail}</strong> and <strong>{contactPhone}</strong>.
-              </>
-            )}
+          <Badge variant="success">REQUEST RECEIVED</Badge>
+          <h1 className="text-3xl font-extrabold text-slate-900">Booking Request Submitted!</h1>
+          <p className="text-sm text-slate-600 max-w-xl mx-auto leading-relaxed">
+            Our flight specialist has received your itinerary and traveller details. We will contact
+            you shortly on <strong>{normalizePhoneInput(contactPhone)}</strong> or{" "}
+            <strong>{effectiveEmail.trim()}</strong> to confirm seats and finalize your e-ticket.
           </p>
+
+          {!submittedLead.fareVerified && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 text-xs font-medium text-amber-800 max-w-xl mx-auto">
+              Live airline fare lock window ended during entry — our desk will re-confirm the latest
+              fare with you before issuing.
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 rounded-2xl bg-slate-50 p-5 text-left border border-slate-200">
             <div>
-              <div className="text-xs text-slate-500">Flywidus Booking Ref</div>
+              <div className="text-xs text-slate-500">Request Reference</div>
               <div className="font-mono text-lg font-extrabold text-slate-900">
-                {confirmedBooking.bookingRef}
+                {submittedLead.leadRef}
               </div>
             </div>
             <div>
-              <div className="text-xs text-slate-500">Airline PNR</div>
-              <div className="font-mono text-lg font-extrabold text-blue-700">
-                {confirmedBooking.pnr ??
-                  (confirmedBooking.status === "TICKETING_FAILED" ? "NOT ISSUED" : "PROCESSING")}
+              <div className="text-xs text-slate-500">Route & Travellers</div>
+              <div className="text-base font-extrabold text-blue-700">
+                {submittedLead.routeSummary} · {submittedLead.passengersCount} Pax
               </div>
             </div>
             <div>
-              <div className="text-xs text-slate-500">Amount Paid</div>
+              <div className="text-xs text-slate-500">Quoted Fare</div>
               <div className="text-lg font-extrabold text-slate-900 tabular-nums">
-                {formatCurrency(confirmedBooking.totalAmount, confirmedBooking.currency)}
+                {formatCurrency(submittedLead.totalAmount, submittedLead.currency)}
               </div>
             </div>
           </div>
 
           <div className="flex flex-wrap justify-center gap-3 pt-3">
-            {confirmedBooking.status === "CONFIRMED" && (
-              <Button variant="accent" size="lg" asChild>
-                <a href={`/api/v1/bookings/${encodeURIComponent(confirmedBooking.bookingRef)}/eticket`}>
-                  <Download className="h-4 w-4" /> Download E-Ticket PDF
-                </a>
-              </Button>
-            )}
-            <Button variant="outline" size="lg" asChild>
-              <Link href="/dashboard">Go to My Trips</Link>
+            <Button variant="cta" size="lg" asChild>
+              <Link href="/">Search More Flights</Link>
             </Button>
           </div>
         </div>
@@ -639,7 +554,10 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
                     </span>
                   </div>
                   {leg.segments.map((seg, sIdx) => (
-                    <div key={sIdx} className="flex flex-wrap items-center justify-between gap-3 text-sm pt-2 border-t border-slate-200/70">
+                    <div
+                      key={sIdx}
+                      className="flex flex-wrap items-center justify-between gap-3 text-sm pt-2 border-t border-slate-200/70"
+                    >
                       <div>
                         <div className="font-bold text-slate-900">
                           {seg.airlineName} ({seg.flightNumber})
@@ -650,8 +568,8 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
                         </div>
                       </div>
                       <div className="text-xs text-slate-600">
-                        Check-in: <strong>{activeFamily?.baggageCheckIn ?? seg.baggageCheckIn}</strong> · Cabin:{" "}
-                        <strong>{seg.baggageCabin}</strong>
+                        Check-in: <strong>{activeFamily?.baggageCheckIn ?? seg.baggageCheckIn}</strong>{" "}
+                        · Cabin: <strong>{seg.baggageCabin}</strong>
                       </div>
                     </div>
                   ))}
@@ -841,7 +759,7 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
                 {/* Contact Info */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
                   <div>
-                    <label className="text-xs font-bold text-slate-700">E-Ticket Email *</label>
+                    <label className="text-xs font-bold text-slate-700">Contact Email *</label>
                     <Input
                       type="email"
                       placeholder="you@example.com"
@@ -852,7 +770,7 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
                   </div>
                   <div>
                     <label className="text-xs font-bold text-slate-700">
-                      Mobile Number (for PNR SMS) *
+                      Mobile / WhatsApp Number *
                     </label>
                     <Input
                       placeholder="+919876543210"
@@ -893,71 +811,87 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
                     <Button
                       variant="accent"
                       onClick={() => {
-                        if (
-                          !effectiveEmail ||
-                          contactPhone.length < 10 ||
-                          passengers.some((p) => !p.firstName || !p.lastName)
-                        ) {
-                          setError("Please fill all passenger names, email and mobile number.");
-                          return;
-                        }
+                        if (!validateStepTwo()) return;
                         setError(null);
                         setStep(3);
                       }}
                     >
-                      Proceed to Payment
+                      Review & Submit Request
                     </Button>
                   </div>
                 )}
               </div>
             )}
 
-            {/* Step 3: Payment Gateway Selection */}
+            {/* Step 3: Booking Request Review & Submission (Lead-Only) */}
             {step === 3 && (
               <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs space-y-5">
-                <h2 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
-                  <CreditCard className="h-5 w-5 text-blue-600" />
-                  Select Secure Payment Gateway
-                </h2>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  {(
-                    [
-                      {
-                        id: "RAZORPAY" as const,
-                        title: "Razorpay",
-                        desc: "UPI, RuPay, Cards & NetBanking",
-                      },
-                      {
-                        id: "CASHFREE" as const,
-                        title: "Cashfree Payments",
-                        desc: "Instant UPI & Indian Banks",
-                      },
-                      {
-                        id: "STRIPE" as const,
-                        title: "Stripe Global",
-                        desc: "International Visa / Mastercard / Amex",
-                      },
-                    ] as const
-                  ).map((gw) => (
-                    <button
-                      key={gw.id}
-                      type="button"
-                      onClick={() => setGateway(gw.id)}
-                      className={cn(
-                        "rounded-xl border p-4 text-left transition-all cursor-pointer",
-                        gateway === gw.id
-                          ? "border-blue-600 bg-blue-50/60 ring-2 ring-blue-600/20"
-                          : "border-slate-200 hover:border-slate-300"
-                      )}
-                    >
-                      <div className="font-extrabold text-sm text-slate-900">{gw.title}</div>
-                      <div className="text-xs text-slate-500 mt-1">{gw.desc}</div>
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
+                    <MailCheck className="h-5 w-5 text-blue-600" />
+                    Confirm Booking Request
+                  </h2>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setError(null);
+                      setStep(2);
+                    }}
+                  >
+                    Edit Traveller Details
+                  </Button>
                 </div>
 
-                <label className="flex items-start gap-2.5 text-xs text-slate-600 cursor-pointer pt-2">
+                <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-4 flex items-start gap-3 text-sm text-emerald-950">
+                  <PhoneCall className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">No online payment required now</div>
+                    <p className="text-xs text-emerald-800 mt-0.5 leading-relaxed">
+                      Submit your booking request to send your live flight itinerary and traveller
+                      details directly to our travel desk. We will confirm seat availability and
+                      contact you on <strong>{normalizePhoneInput(contactPhone)}</strong> or{" "}
+                      <strong>{effectiveEmail.trim()}</strong> to finalize ticketing.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <div className="text-slate-500">Selected Route</div>
+                    <div className="font-bold text-slate-900 mt-0.5">{routeSummary}</div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Travellers</div>
+                    <div className="font-bold text-slate-900 mt-0.5">
+                      {passengers.length} {passengers.length === 1 ? "Passenger" : "Passengers"} (
+                      {passengers.map((p) => `${p.firstName} ${p.lastName}`).join(", ")})
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500">Callback Contact</div>
+                    <div className="font-bold text-slate-900 mt-0.5">
+                      {normalizePhoneInput(contactPhone)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-slate-700 block">
+                    Special Requests / Preferred Callback Time (Optional)
+                  </label>
+                  <textarea
+                    rows={3}
+                    maxLength={500}
+                    placeholder="e.g. Please call on WhatsApp after 5 PM, wheelchair assistance needed, or alternate timing options..."
+                    value={specialRequests}
+                    onChange={(e) => setSpecialRequests(e.target.value)}
+                    className="w-full rounded-lg border border-input bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600/20"
+                  />
+                </div>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-600 cursor-pointer pt-1">
                   <Checkbox
                     checked={acceptedTerms}
                     onCheckedChange={(c) => setAcceptedTerms(c === true)}
@@ -973,13 +907,13 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
                   variant="cta"
                   size="lg"
                   disabled={!acceptedTerms || submitting}
-                  onClick={handleProceedToPayment}
+                  onClick={handleSubmitBookingLead}
                   className="w-full"
                 >
-                  <Lock className="h-4 w-4" />
+                  <Send className="h-4 w-4" />
                   {submitting
-                    ? "Processing Payment & Confirming PNR..."
-                    : `Pay ${formatCurrency(grandTotal, offer.fareBreakdown.currency)} & Issue Ticket`}
+                    ? "Submitting Booking Request..."
+                    : `Submit Booking Request (${formatCurrency(grandTotal, offer.fareBreakdown.currency)})`}
                 </Button>
               </div>
             )}
@@ -1032,7 +966,7 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
               </div>
 
               <div className="border-t pt-3 flex items-baseline justify-between">
-                <span className="text-base font-extrabold text-slate-900">Total Amount</span>
+                <span className="text-base font-extrabold text-slate-900">Estimated Total</span>
                 <span className="text-2xl font-extrabold text-blue-700 tabular-nums">
                   {formatCurrency(grandTotal, offer.fareBreakdown.currency)}
                 </span>
@@ -1058,8 +992,8 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
 
               <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-500 flex items-start gap-2">
                 <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
-                Your ticket is confirmed only after live supplier PNR verification. Failed issuance
-                after payment triggers automatic refund protection.
+                No card or advance payment charged online. Submit your booking request and our
+                specialist will confirm your seat & issue your e-ticket.
               </div>
             </div>
           </aside>
@@ -1068,4 +1002,3 @@ export function BookingCheckoutClient({ offerId, fareFamilyId }: BookingCheckout
     </div>
   );
 }
-

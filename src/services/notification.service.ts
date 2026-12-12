@@ -73,47 +73,222 @@ async function sendLeadMail(params: {
   }
 }
 
+export interface BookingLeadPassenger {
+  paxType: string;
+  title: string;
+  firstName: string;
+  lastName: string;
+  gender?: string;
+  dateOfBirth?: string;
+  nationality?: string;
+  passportNumber?: string;
+  passportExpiry?: string;
+  ancillaries?: {
+    baggageName?: string;
+    mealName?: string;
+    seatNumber?: string;
+  };
+}
+
+export interface BookingLeadSegment {
+  airlineName: string;
+  flightNumber: string;
+  originIata: string;
+  destinationIata: string;
+  departureAt: string;
+  arrivalAt: string;
+  baggageCheckIn?: string;
+  baggageCabin?: string;
+}
+
 export const NotificationService = {
   async sendBookingLead(params: {
     bookingRef: string;
+    offerId?: string;
     supplierCode: string;
     tripType: string;
     cabinClass: string;
+    fareFamilyName?: string;
+    fareStatusNote?: string;
+    isRefundable?: boolean;
     contactEmail: string;
     contactPhone: string;
     totalAmount: number;
     currency: string;
     itinerarySummary: string;
-    passengers: Array<{ paxType: string; title: string; firstName: string; lastName: string }>;
+    specialRequests?: string;
+    gst?: { gstin: string; companyName: string } | null;
+    couponCode?: string | null;
+    discountAmount?: number;
+    fareBreakdown?: {
+      baseFare: number;
+      taxesAndFees: number;
+      ancillaryTotal: number;
+    };
+    segments?: BookingLeadSegment[];
+    passengers: BookingLeadPassenger[];
   }): Promise<boolean> {
-    const paxNames = params.passengers
-      .map((p) => `${p.title} ${p.firstName} ${p.lastName} (${p.paxType})`)
-      .join(", ");
     const formattedTotal = formatCurrency(params.totalAmount, params.currency);
-    const subject = `[Flywidus Lead] Checkout ${params.bookingRef} — ${params.itinerarySummary} (${formattedTotal})`;
+    const subject = `[Flywidus Lead] ${params.bookingRef} — ${params.itinerarySummary} (${formattedTotal})`;
+
+    const segmentLines = (params.segments ?? []).map((s, idx) => {
+      const bag = [
+        s.baggageCheckIn ? `Check-in: ${s.baggageCheckIn}` : "",
+        s.baggageCabin ? `Cabin: ${s.baggageCabin}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      return `  ${idx + 1}. ${s.airlineName} (${s.flightNumber}) | ${s.originIata} ${s.departureAt} -> ${s.destinationIata} ${s.arrivalAt}${bag ? ` [${bag}]` : ""}`;
+    });
+
+    const paxLines = params.passengers.map((p, idx) => {
+      const meta = [
+        p.gender ? `Gender: ${p.gender}` : "",
+        p.dateOfBirth ? `DOB: ${p.dateOfBirth}` : "",
+        p.nationality ? `Nat: ${p.nationality}` : "",
+        p.passportNumber ? `Passport: ${p.passportNumber}` : "",
+        p.passportExpiry ? `Exp: ${p.passportExpiry}` : "",
+      ]
+        .filter(Boolean)
+        .join(" | ");
+      const addOns = [
+        p.ancillaries?.baggageName ? `Baggage: ${p.ancillaries.baggageName}` : "",
+        p.ancillaries?.mealName ? `Meal: ${p.ancillaries.mealName}` : "",
+        p.ancillaries?.seatNumber ? `Seat: ${p.ancillaries.seatNumber}` : "",
+      ]
+        .filter(Boolean)
+        .join(" | ");
+      return `  ${idx + 1}. ${p.title} ${p.firstName} ${p.lastName} (${p.paxType})${meta ? ` — ${meta}` : ""}${addOns ? ` [Add-ons: ${addOns}]` : ""}`;
+    });
+
+    const discountLine =
+      params.discountAmount && params.discountAmount > 0
+        ? ` - Promo ${params.couponCode ?? ""} (${formatCurrency(params.discountAmount, params.currency)})`
+        : "";
+
     const text = [
-      `New Flight Checkout Lead on Flywidus`,
-      `Booking Ref: ${params.bookingRef}`,
+      `New Flight Booking Lead on Flywidus`,
+      `Lead Ref: ${params.bookingRef}`,
+      params.offerId ? `Offer ID: ${params.offerId}` : "",
+      params.fareStatusNote ? `Status Note: ${params.fareStatusNote}` : "",
       `Route: ${params.itinerarySummary}`,
-      `Trip / Cabin: ${params.tripType} / ${params.cabinClass}`,
+      `Trip / Cabin: ${params.tripType} / ${params.cabinClass}${params.fareFamilyName ? ` / ${params.fareFamilyName}` : ""}`,
+      typeof params.isRefundable === "boolean"
+        ? `Fare Type: ${params.isRefundable ? "Refundable" : "Non-Refundable"}`
+        : "",
       `Supplier: ${params.supplierCode}`,
-      `Estimated Total: ${formattedTotal} (${params.totalAmount} ${params.currency})`,
+      params.fareBreakdown
+        ? `Fare Breakdown: Base ${formatCurrency(params.fareBreakdown.baseFare, params.currency)} + Taxes/Fees ${formatCurrency(params.fareBreakdown.taxesAndFees, params.currency)}${params.fareBreakdown.ancillaryTotal > 0 ? ` + Add-ons ${formatCurrency(params.fareBreakdown.ancillaryTotal, params.currency)}` : ""}${discountLine}`
+        : "",
+      `Quoted Total: ${formattedTotal} (${params.totalAmount} ${params.currency})`,
       `Customer Email: ${params.contactEmail}`,
-      `Customer Phone: ${params.contactPhone}`,
-      `Travellers (${params.passengers.length}): ${paxNames}`,
-    ].join("\n");
+      `Customer Phone / WhatsApp: ${params.contactPhone}`,
+      params.gst ? `GST Details: ${params.gst.gstin} — ${params.gst.companyName}` : "",
+      params.specialRequests ? `Special Requests: ${params.specialRequests}` : "",
+      segmentLines.length > 0 ? `Flight Segments:\n${segmentLines.join("\n")}` : "",
+      `Travellers (${params.passengers.length}):\n${paxLines.join("\n")}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const segmentsHtml =
+      (params.segments?.length ?? 0) > 0
+        ? `
+          <h3 style="margin:18px 0 8px;font-size:14px;color:#0A1931;border-bottom:1px solid #e2e8f0;padding-bottom:6px">Flight Itinerary</h3>
+          <table style="width:100%;border-collapse:collapse;font-size:13px">
+            <thead>
+              <tr style="background:#f8fafc;text-align:left;color:#475569">
+                <th style="padding:8px;border:1px solid #e2e8f0">Flight</th>
+                <th style="padding:8px;border:1px solid #e2e8f0">Sector & Timing</th>
+                <th style="padding:8px;border:1px solid #e2e8f0">Baggage</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${(params.segments ?? [])
+                .map(
+                  (s) => `
+                <tr>
+                  <td style="padding:8px;border:1px solid #e2e8f0"><strong>${escapeHtml(s.airlineName)}</strong><br/><span style="color:#64748b">${escapeHtml(s.flightNumber)}</span></td>
+                  <td style="padding:8px;border:1px solid #e2e8f0"><strong>${escapeHtml(s.originIata)} → ${escapeHtml(s.destinationIata)}</strong><br/><span style="color:#475569">${escapeHtml(s.departureAt)} → ${escapeHtml(s.arrivalAt)}</span></td>
+                  <td style="padding:8px;border:1px solid #e2e8f0">Check-in: ${escapeHtml(s.baggageCheckIn ?? "Included")}<br/>Cabin: ${escapeHtml(s.baggageCabin ?? "7 kg")}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        `
+        : "";
+
+    const passengersHtml = `
+      <h3 style="margin:18px 0 8px;font-size:14px;color:#0A1931;border-bottom:1px solid #e2e8f0;padding-bottom:6px">Travellers (${params.passengers.length})</h3>
+      <table style="width:100%;border-collapse:collapse;font-size:13px">
+        <thead>
+          <tr style="background:#f8fafc;text-align:left;color:#475569">
+            <th style="padding:8px;border:1px solid #e2e8f0"># & Passenger</th>
+            <th style="padding:8px;border:1px solid #e2e8f0">ID & DOB</th>
+            <th style="padding:8px;border:1px solid #e2e8f0">Add-ons</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${params.passengers
+            .map((p, idx) => {
+              const idParts = [
+                p.gender ? `Gender: ${escapeHtml(p.gender)}` : "",
+                p.dateOfBirth ? `DOB: ${escapeHtml(p.dateOfBirth)}` : "",
+                p.nationality ? `Nat: ${escapeHtml(p.nationality)}` : "",
+                p.passportNumber ? `Passport: ${escapeHtml(p.passportNumber)}` : "",
+                p.passportExpiry ? `Exp: ${escapeHtml(p.passportExpiry)}` : "",
+              ]
+                .filter(Boolean)
+                .join("<br/>");
+              const addOnParts = [
+                p.ancillaries?.baggageName ? `Baggage: ${escapeHtml(p.ancillaries.baggageName)}` : "",
+                p.ancillaries?.mealName ? `Meal: ${escapeHtml(p.ancillaries.mealName)}` : "",
+                p.ancillaries?.seatNumber ? `Seat: ${escapeHtml(p.ancillaries.seatNumber)}` : "",
+              ]
+                .filter(Boolean)
+                .join("<br/>");
+              return `
+                <tr>
+                  <td style="padding:8px;border:1px solid #e2e8f0"><strong>${idx + 1}. ${escapeHtml(p.title)} ${escapeHtml(p.firstName)} ${escapeHtml(p.lastName)}</strong><br/><span style="color:#64748b">${escapeHtml(p.paxType)}</span></td>
+                  <td style="padding:8px;border:1px solid #e2e8f0">${idParts || "—"}</td>
+                  <td style="padding:8px;border:1px solid #e2e8f0">${addOnParts || "None"}</td>
+                </tr>`;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+
+    const fareHtml = params.fareBreakdown
+      ? `
+        <div style="margin-top:16px;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:13px">
+          <div><strong>Base Fare:</strong> ${escapeHtml(formatCurrency(params.fareBreakdown.baseFare, params.currency))}</div>
+          <div><strong>Taxes & Fees:</strong> ${escapeHtml(formatCurrency(params.fareBreakdown.taxesAndFees, params.currency))}</div>
+          ${params.fareBreakdown.ancillaryTotal > 0 ? `<div><strong>Baggage, Meals & Seats:</strong> ${escapeHtml(formatCurrency(params.fareBreakdown.ancillaryTotal, params.currency))}</div>` : ""}
+          ${params.discountAmount && params.discountAmount > 0 ? `<div style="color:#047857"><strong>Promo (${escapeHtml(params.couponCode ?? "")}):</strong> -${escapeHtml(formatCurrency(params.discountAmount, params.currency))}</div>` : ""}
+          <div style="margin-top:6px;padding-top:6px;border-top:1px solid #cbd5e1;font-size:15px"><strong>Quoted Total:</strong> ${escapeHtml(formattedTotal)} (${params.totalAmount} ${escapeHtml(params.currency)})</div>
+        </div>
+      `
+      : `<p><strong>Amount:</strong> ${escapeHtml(formattedTotal)} (${params.totalAmount} ${escapeHtml(params.currency)}) · <strong>Supplier:</strong> ${escapeHtml(params.supplierCode)}</p>`;
 
     const html = `
-      <div style="font-family:Arial,sans-serif;max-width:620px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden">
-        <div style="background:#0A1931;color:#fff;padding:16px 20px">
-          <h2 style="margin:0;font-size:18px">New Flight Checkout Lead — ${escapeHtml(params.bookingRef)}</h2>
+      <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden">
+        <div style="background:#0A1931;color:#fff;padding:18px 22px">
+          <div style="font-size:12px;text-transform:uppercase;letter-spacing:0.06em;color:#fbbf24;font-weight:700">Flywidus Booking Request Lead</div>
+          <h2 style="margin:4px 0 0;font-size:20px">${escapeHtml(params.itinerarySummary)} — ${escapeHtml(params.bookingRef)}</h2>
         </div>
-        <div style="padding:20px;font-size:14px;color:#0f172a;line-height:1.6">
-          <p><strong>Route:</strong> ${escapeHtml(params.itinerarySummary)} (${escapeHtml(params.tripType)} · ${escapeHtml(params.cabinClass)})</p>
-          <p><strong>Amount:</strong> ${escapeHtml(formattedTotal)} (${params.totalAmount} ${escapeHtml(params.currency)}) · <strong>Supplier:</strong> ${escapeHtml(params.supplierCode)}</p>
-          <p><strong>Customer Email:</strong> <a href="mailto:${escapeHtml(params.contactEmail)}">${escapeHtml(params.contactEmail)}</a></p>
-          <p><strong>Customer Phone:</strong> <a href="tel:${escapeHtml(params.contactPhone)}">${escapeHtml(params.contactPhone)}</a></p>
-          <p><strong>Travellers (${params.passengers.length}):</strong> ${escapeHtml(paxNames)}</p>
+        <div style="padding:20px 22px;font-size:14px;color:#0f172a;line-height:1.55">
+          ${params.fareStatusNote ? `<p style="background:#fffbeb;border:1px solid #fde68a;color:#92400e;padding:10px 12px;border-radius:8px;font-size:13px;margin-top:0"><strong>Offer Status:</strong> ${escapeHtml(params.fareStatusNote)}</p>` : ""}
+          <p><strong>Customer Email:</strong> <a href="mailto:${escapeHtml(params.contactEmail)}">${escapeHtml(params.contactEmail)}</a><br/>
+          <strong>Customer Phone / WhatsApp:</strong> <a href="tel:${escapeHtml(params.contactPhone)}">${escapeHtml(params.contactPhone)}</a></p>
+          <p><strong>Trip / Cabin:</strong> ${escapeHtml(params.tripType)} · ${escapeHtml(params.cabinClass)}${params.fareFamilyName ? ` · ${escapeHtml(params.fareFamilyName)}` : ""}${typeof params.isRefundable === "boolean" ? ` · ${params.isRefundable ? "Refundable" : "Non-Refundable"}` : ""}<br/>
+          <strong>Supplier:</strong> ${escapeHtml(params.supplierCode)}${params.offerId ? ` · <strong>Offer ID:</strong> <code>${escapeHtml(params.offerId)}</code>` : ""}</p>
+          ${params.gst ? `<p><strong>GST Invoice Requested:</strong> ${escapeHtml(params.gst.gstin)} — ${escapeHtml(params.gst.companyName)}</p>` : ""}
+          ${params.specialRequests ? `<p style="background:#eff6ff;border:1px solid #bfdbfe;padding:10px 12px;border-radius:8px"><strong>Special Requests:</strong> ${escapeHtml(params.specialRequests)}</p>` : ""}
+          ${segmentsHtml}
+          ${passengersHtml}
+          ${fareHtml}
         </div>
       </div>
     `;
