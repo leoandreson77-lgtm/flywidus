@@ -45,7 +45,7 @@ function buildSearchCacheKey(criteria: CanonicalSearchRequest): string {
     cur: criteria.currency,
     dir: Boolean(criteria.directOnly),
   });
-  return `search:${sha256(normalized)}`;
+  return `search:v2:${sha256(normalized)}`;
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -209,7 +209,7 @@ export const SearchService = {
         await Promise.all(
           finalOffers.map((offer) =>
             cacheSet(
-              `offer:${offer.offerId}`,
+              `offer:v2:${offer.offerId}`,
               { offer, criteria },
               OFFER_TTL_SECONDS
             )
@@ -268,7 +268,7 @@ export const SearchService = {
 
   async getCachedOffer(offerId: string): Promise<{ offer: CanonicalFlightOffer; criteria: CanonicalSearchRequest }> {
     const entry = await cacheGet<{ offer: CanonicalFlightOffer; criteria: CanonicalSearchRequest }>(
-      `offer:${offerId}`
+      `offer:v2:${offerId}`
     );
     if (!entry) {
       // Fallback: check persisted FlightOffer table if Redis evicted or expired slightly after selection
@@ -321,7 +321,7 @@ export const SearchService = {
               offerId,
               passengerCounts: criteria.passengers,
             };
-            await cacheSet(`offer:${offerId}`, { offer: hydrated, criteria }, OFFER_TTL_SECONDS);
+            await cacheSet(`offer:v2:${offerId}`, { offer: hydrated, criteria }, OFFER_TTL_SECONDS);
             return { offer: hydrated, criteria };
           }
         } catch {
@@ -365,7 +365,7 @@ export const SearchService = {
     };
 
     // Refresh Redis offer snapshot with verified fare
-    await cacheSet(`offer:${offer.offerId}`, { offer: result, criteria }, OFFER_TTL_SECONDS);
+    await cacheSet(`offer:v2:${offer.offerId}`, { offer: result, criteria }, OFFER_TTL_SECONDS);
 
     // Best-effort durable DB snapshot for checkout audit
     try {

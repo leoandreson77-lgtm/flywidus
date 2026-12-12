@@ -1,6 +1,8 @@
 import { differenceInMinutes, parseISO } from "date-fns";
+import { DEFAULT_CURRENCY } from "@/config/constants";
 import { env } from "@/config/env";
 import { SupplierError } from "@/lib/errors";
+import { convertToInr } from "@/lib/utils";
 import type { IFlightSupplierAdapter } from "@/services/suppliers/supplier.interface";
 import type {
   CabinClass,
@@ -175,13 +177,31 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
       };
     });
 
-    const total = Number.parseFloat(raw.total_amount);
-    const base = raw.base_amount ? Number.parseFloat(raw.base_amount) : Number((total * 0.78).toFixed(2));
-    const taxes = raw.tax_amount ? Number.parseFloat(raw.tax_amount) : Number((total - base).toFixed(2));
+    const sourceCurrency = (raw.total_currency || DEFAULT_CURRENCY).toUpperCase();
+    const rawTotal = Number.parseFloat(raw.total_amount);
+    const rawBase = raw.base_amount
+      ? Number.parseFloat(raw.base_amount)
+      : Number((rawTotal * 0.78).toFixed(2));
+    const total = convertToInr(rawTotal, sourceCurrency);
+    const base = convertToInr(rawBase, sourceCurrency);
+    const taxes = Math.max(0, Math.round((total - base) * 100) / 100);
     const refundable = Boolean(raw.conditions?.refund_before_departure?.allowed);
     const changeable = Boolean(raw.conditions?.change_before_departure?.allowed);
     const totalDurationMinutes = legs.reduce((acc, l) => acc + l.totalDurationMinutes, 0);
     const maxStops = legs.reduce((acc, l) => Math.max(acc, l.stops), 0);
+
+    const cancellationFee = raw.conditions?.refund_before_departure?.penalty_amount
+      ? convertToInr(
+          Number.parseFloat(raw.conditions.refund_before_departure.penalty_amount),
+          raw.conditions.refund_before_departure.penalty_currency ?? sourceCurrency
+        )
+      : undefined;
+    const changeFee = raw.conditions?.change_before_departure?.penalty_amount
+      ? convertToInr(
+          Number.parseFloat(raw.conditions.change_before_departure.penalty_amount),
+          raw.conditions.change_before_departure.penalty_currency ?? sourceCurrency
+        )
+      : undefined;
 
     return {
       offerId: `duffel_${raw.id}`,
@@ -198,13 +218,9 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
       fareRules: {
         refundable,
         changeable,
-        cancellationFee: raw.conditions?.refund_before_departure?.penalty_amount
-          ? Number.parseFloat(raw.conditions.refund_before_departure.penalty_amount)
-          : undefined,
-        changeFee: raw.conditions?.change_before_departure?.penalty_amount
-          ? Number.parseFloat(raw.conditions.change_before_departure.penalty_amount)
-          : undefined,
-        currency: raw.total_currency,
+        cancellationFee,
+        changeFee,
+        currency: DEFAULT_CURRENCY,
         summaryText: refundable
           ? "Refundable before departure subject to airline penalty."
           : "Non-refundable fare. Airport taxes may be partially refundable.",
@@ -230,7 +246,7 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
         discountAmount: 0,
         totalAmount: total,
         expectedCommission: 0,
-        currency: raw.total_currency,
+        currency: DEFAULT_CURRENCY,
         perPassengerAvg: total,
       },
       supportsSeatMap: true,
@@ -322,8 +338,8 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
       code: svc.id,
       name: svc.type === "baggage" ? "Extra Checked Baggage" : "Paid Ancillary Service",
       description: `Duffel ${svc.type} service`,
-      price: Number.parseFloat(svc.total_amount),
-      currency: svc.total_currency,
+      price: convertToInr(Number.parseFloat(svc.total_amount), svc.total_currency || DEFAULT_CURRENCY),
+      currency: DEFAULT_CURRENCY,
     }));
 
     return {
@@ -388,8 +404,13 @@ export class DuffelAdapter implements IFlightSupplierAdapter {
                   available: Boolean(el.available_services?.length),
                   isExitRow: false,
                   isExtraLegroom: false,
-                  price: el.available_services?.[0] ? Number.parseFloat(el.available_services[0].total_amount) : 0,
-                  currency: el.available_services?.[0]?.total_currency ?? "INR",
+                  price: el.available_services?.[0]
+                    ? convertToInr(
+                        Number.parseFloat(el.available_services[0].total_amount),
+                        el.available_services[0].total_currency || DEFAULT_CURRENCY
+                      )
+                    : 0,
+                  currency: DEFAULT_CURRENCY,
                 }))
             ),
           })),

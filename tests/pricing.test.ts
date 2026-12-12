@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeOfferPricing, selectBestRule, type MarkupRuleInput, type CommissionRuleInput } from "@/services/pricing.service";
+import { DuffelAdapter } from "@/services/suppliers/duffel.adapter";
 import type { CanonicalFlightOffer } from "@/types/flight";
 
 const sampleOffer: CanonicalFlightOffer = {
@@ -111,6 +112,64 @@ describe("Pricing, Markup & Commission Engine", () => {
     expect(breakdown.markupAmount).toBe(2.34);
     expect(breakdown.convenienceFee).toBe(3.52);
     expect(breakdown.totalAmount).toBe(100.89);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("converts Duffel USD search offers and ancillaries into Indian Rupees (INR)", async () => {
+    const adapter = new DuffelAdapter("duffel_test_token");
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          data: {
+            id: "off_inr_1",
+            total_amount: "135.00",
+            base_amount: "107.00",
+            tax_amount: "28.00",
+            total_currency: "USD",
+            expires_at: "2026-12-30T10:00:00Z",
+            owner: { iata_code: "AI", name: "Air India" },
+            conditions: {
+              refund_before_departure: { allowed: true, penalty_amount: "20.00", penalty_currency: "USD" },
+            },
+            slices: [
+              {
+                origin: { iata_code: "DEL" },
+                destination: { iata_code: "BOM" },
+                segments: [
+                  {
+                    marketing_carrier: { iata_code: "AI", name: "Air India" },
+                    marketing_carrier_flight_number: "2941",
+                    origin: { iata_code: "DEL" },
+                    destination: { iata_code: "BOM" },
+                    departing_at: "2026-12-20T16:30:00Z",
+                    arriving_at: "2026-12-20T18:55:00Z",
+                  },
+                ],
+              },
+            ],
+            available_services: [
+              { id: "ase_bag1", type: "baggage", total_amount: "10.00", total_currency: "USD" },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    const priced = await adapter.priceOffer("off_inr_1");
+    expect(priced.fareBreakdown.currency).toBe("INR");
+    expect(priced.fareRules.currency).toBe("INR");
+    expect(priced.fareBreakdown.baseFare).toBe(9095);
+    expect(priced.fareBreakdown.supplierTaxes).toBe(2380);
+    expect(priced.fareBreakdown.totalAmount).toBe(11475);
+    expect(priced.fareRules.cancellationFee).toBe(1700);
+    expect(priced.availableAncillaries[0]?.price).toBe(850);
+    expect(priced.availableAncillaries[0]?.currency).toBe("INR");
+    expect(priced.supplierRawContext?.supplierCurrency).toBe("USD");
+    expect(priced.supplierRawContext?.supplierTotalAmount).toBe("135.00");
   });
 });
 

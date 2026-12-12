@@ -45,13 +45,27 @@ const INR_PER_CURRENCY: Record<string, number> = {
   EUR: 92,
   AED: 23,
   SAR: 22.6,
+  QAR: 23.3,
+  KWD: 277,
+  OMR: 221,
+  BHD: 225,
   SGD: 63,
   AUD: 55,
   CAD: 61,
+  THB: 2.5,
+  MYR: 19,
+  JPY: 0.56,
 };
 
 export function convertFromInr(amountInr: number, currency = "INR"): number {
   const rate = INR_PER_CURRENCY[currency.toUpperCase()] ?? 1;
   return Math.round((amountInr / rate) * 100) / 100;
+}
+
+export function convertToInr(amount: number, fromCurrency = "INR"): number {
+  const upper = fromCurrency.toUpperCase();
+  if (upper === "INR") return Math.round(amount * 100) / 100;
+  const rate = INR_PER_CURRENCY[upper] ?? 1;
+  return Math.round(amount * rate * 100) / 100;
 }
 
