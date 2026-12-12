@@ -151,8 +151,10 @@ export function FlightSearchWidget({
   return (
     <div
       className={cn(
-        "rounded-2xl bg-white shadow-xl shadow-slate-900/10 border border-slate-200/80",
-        compact ? "p-4" : "p-5 sm:p-7"
+        "rounded-2xl border",
+        compact
+          ? "bg-white p-4 shadow-xl shadow-slate-900/10 border-slate-200/80"
+          : "flywidus-glass-card p-5 sm:p-7 shadow-2xl shadow-slate-950/25 border-white/60 ring-1 ring-white/40"
       )}
     >
       {/* Top Row: Trip Type & Direct Toggle */}

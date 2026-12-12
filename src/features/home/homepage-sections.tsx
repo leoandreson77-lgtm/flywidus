@@ -224,20 +224,30 @@ export function HomepageSections() {
       </section>
 
       {/* Promotional Spotlight Banner */}
-      <section className="overflow-hidden rounded-3xl bg-gradient-to-r from-[#0A1931] via-[#122D5A] to-[#1D63ED] p-8 sm:p-10 text-white shadow-xl flex flex-col md:flex-row items-center justify-between gap-6">
-        <div className="space-y-3 max-w-xl">
-          <div className="inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 text-xs font-bold text-amber-300">
+      <section className="relative overflow-hidden rounded-3xl bg-[#0A1931] p-8 sm:p-10 text-white shadow-xl flex flex-col md:flex-row items-center justify-between gap-6 border border-blue-900/50">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 opacity-40"
+          style={{
+            backgroundImage:
+              'linear-gradient(95deg, #0A1931 35%, rgba(18, 45, 90, 0.72) 70%, rgba(29, 99, 237, 0.45) 100%), url("/hero-flights-bg.jpg")',
+            backgroundSize: "cover",
+            backgroundPosition: "center 55%",
+          }}
+        />
+        <div className="relative z-10 space-y-3 max-w-xl">
+          <div className="inline-flex items-center gap-2 rounded-full bg-white/10 backdrop-blur-sm border border-white/15 px-3 py-1 text-xs font-bold text-amber-300">
             <PlaneTakeoff className="h-4 w-4" /> Multi-Supplier Live Fare Guarantee
           </div>
           <h2 className="text-2xl sm:text-3xl font-extrabold">
             Smarter Fare Routing Across GDS, NDC & Indian Consolidators
           </h2>
           <p className="text-sm text-blue-100 leading-relaxed">
-            Every search checks live airline seats, verifies real-time prices before payment, and
-            confirms your supplier PNR before issuing your downloadable e-ticket.
+            Every search checks live airline seats, verifies real-time prices, and connects your
+            request straight to our travel desk for rapid confirmation.
           </p>
         </div>
-        <Button variant="cta" size="lg" asChild className="shrink-0">
+        <Button variant="cta" size="lg" asChild className="relative z-10 shrink-0 shadow-lg">
           <Link href="/flights/search?from=DEL&to=DXB">Compare International Fares</Link>
         </Button>
       </section>
